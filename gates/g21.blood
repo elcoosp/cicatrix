@@ -1,0 +1,255 @@
+namespace cicatrix.gates
+
+// Gate G21 — R21: additive per-call cancellation tokens. A token cancels one call and every
+// nested Db.get it triggers, writes no memo entry, leaves snapshots and normal calls untouched,
+// and a snapshot-level Runtime.cancel still cancels as before.
+
+priv fn g21_as_u64(v: cicatrix.core.Value, d: u64) -> u64 {
+    match cicatrix.core.Value.as_u64(v) {
+        .Some(n) => n,
+        .None => d,
+    }
+}
+
+priv fn g21_close_rt(move rt: cicatrix.engine.Runtime) needs { std.sys.Fs } {
+    let _ = try { cicatrix.engine.Runtime.close(move rt)? } catch { e => { let _ = e; 0u64 } }
+}
+
+priv fn g21_q(name: str) -> cicatrix.core.QueryId {
+    cicatrix.core.QueryId { name: name.clone(), version: 1u32 }
+}
+
+priv fn g21_in_spec() -> cicatrix.core.Spec {
+    cicatrix.core.Spec { name: "g21_in".clone(), version: 1u32, kind: .Input, durability: .Low }
+}
+
+priv fn g21_der_spec(name: str) -> cicatrix.core.Spec {
+    cicatrix.core.Spec { name: name.clone(), version: 1u32, kind: .Derived, durability: .Low }
+}
+
+priv struct G21Leaf {}
+impl cicatrix.engine.Query for G21Leaf {
+    fn spec() -> cicatrix.core.Spec { g21_der_spec("g21_leaf") }
+    fn compute(db: cicatrix.engine.Db, key: cicatrix.core.Key) -> cicatrix.core.Value fails { cicatrix.core.Error } {
+        let v = cicatrix.engine.Db.get_by(db, g21_q("g21_in"), key)?
+        cicatrix.core.Value.from_u64(g21_as_u64(v, 0u64) + 1u64)
+    }
+}
+
+priv struct G21Mid {}
+impl cicatrix.engine.Query for G21Mid {
+    fn spec() -> cicatrix.core.Spec { g21_der_spec("g21_mid") }
+    fn compute(db: cicatrix.engine.Db, key: cicatrix.core.Key) -> cicatrix.core.Value fails { cicatrix.core.Error } {
+        let v = cicatrix.engine.Db.get<G21Leaf>(db, key)?
+        cicatrix.core.Value.from_u64(g21_as_u64(v, 0u64) + 1u64)
+    }
+}
+
+priv struct G21Top {}
+impl cicatrix.engine.Query for G21Top {
+    fn spec() -> cicatrix.core.Spec { g21_der_spec("g21_top") }
+    fn compute(db: cicatrix.engine.Db, key: cicatrix.core.Key) -> cicatrix.core.Value fails { cicatrix.core.Error } {
+        let v = cicatrix.engine.Db.get<G21Mid>(db, key)?
+        cicatrix.core.Value.from_u64(g21_as_u64(v, 0u64) + 1u64)
+    }
+}
+
+priv struct G21Wait {}
+impl cicatrix.engine.Query for G21Wait {
+    fn spec() -> cicatrix.core.Spec { g21_der_spec("g21_wait") }
+    fn compute(db: cicatrix.engine.Db, key: cicatrix.core.Key) -> cicatrix.core.Value fails { cicatrix.core.Error } {
+        let spins: u64 = 0u64
+        while !cicatrix.engine.Db.is_cancelled(db) && spins < 1_000_000u64 {
+            std.tasks.fiber_yield()
+            spins = spins + 1u64
+        }
+        let v = cicatrix.engine.Db.get<G21Leaf>(db, key)?
+        cicatrix.core.Value.from_u64(g21_as_u64(v, 0u64) + 1u64)
+    }
+}
+
+priv fn g21_seed(mut rt: cicatrix.engine.Runtime) -> cicatrix.core.QueryId fails { cicatrix.core.Error } {
+    let input: cicatrix.core.QueryId = cicatrix.engine.Runtime.input(mut rt, g21_in_spec())?
+    let _ = cicatrix.engine.Runtime.declare<G21Leaf>(mut rt)?
+    let _ = cicatrix.engine.Runtime.declare<G21Mid>(mut rt)?
+    let _ = cicatrix.engine.Runtime.declare<G21Top>(mut rt)?
+    let _ = cicatrix.engine.Runtime.declare<G21Wait>(mut rt)?
+    let _ = cicatrix.engine.Runtime.set(mut rt, input, cicatrix.core.Key.from_u64(7u64), cicatrix.core.Value.from_u64(10u64))?
+    input
+}
+
+priv fn g21_get_tok<Q: cicatrix.engine.Query>(
+    snap: cicatrix.engine.Snapshot,
+    k: u64,
+    tok: cicatrix.engine.Token,
+) -> Result<cicatrix.core.Value, cicatrix.core.Error> {
+    let res: Result<cicatrix.core.Value, cicatrix.core.Error> = try {
+        Result.Ok(cicatrix.engine.Snapshot.get_with_token<Q>(snap, cicatrix.core.Key.from_u64(k), tok)?)
+    } catch {
+        e => Result.Err(e),
+    }
+    res
+}
+
+priv fn g21_is_cancelled_result(res: Result<cicatrix.core.Value, cicatrix.core.Error>) -> bool {
+    match res {
+        .Err(cicatrix.core.Error.Cancelled) => true,
+        _ => false,
+    }
+}
+
+priv fn g21_wait_fiber(
+    ss: cicatrix.engine.SharedSnapshot,
+    tok: cicatrix.engine.Token,
+) -> u64 {
+    let res: Result<cicatrix.core.Value, cicatrix.core.Error> = try {
+        Result.Ok(cicatrix.engine.SharedSnapshot.get_with_token<G21Wait>(ss, cicatrix.core.Key.from_u64(7u64), tok)?)
+    } catch {
+        e => Result.Err(e),
+    }
+    if g21_is_cancelled_result(res) { return 1u64 }
+    0u64
+}
+
+priv fn g21_count_will_execute(events: Vec<cicatrix.obs.Event>, name: str) -> u64 {
+    let n: u64 = 0u64
+    for ev in events {
+        match ev {
+            .WillExecute { query, .. } => {
+                if query.name == name { n = n + 1u64 }
+            },
+            _ => {},
+        }
+    }
+    n
+}
+
+priv fn g21_run_scope(
+    ss: cicatrix.engine.SharedSnapshot,
+    tok: cicatrix.engine.Token,
+) -> u64 needs { std.tasks.Tasks } {
+    scope {
+        let f0 = fork { g21_wait_fiber(ss, tok) }
+        let f1 = fork { cicatrix.engine.Token.cancel(tok); 1u64 }
+        let j0 = std.tasks.Task.join_ok(move f0)
+        let j1 = std.tasks.Task.join_ok(move f1)
+        j0 + j1
+    }
+}
+
+test "gate G21: a token cancelled before the call writes no memo entry and leaves normal calls alone" {
+    provide { std.sys.MemFs } {
+        let rt = cicatrix.engine.Runtime.new(cicatrix.engine.Options { event_capacity: 64u64 })?
+        defer g21_close_rt(move rt)
+        let _ = g21_seed(mut rt)?
+        let snap: cicatrix.engine.Snapshot = cicatrix.engine.Runtime.snapshot(rt)?
+        defer cicatrix.engine.Snapshot.close(move snap)
+        let tok: cicatrix.engine.Token = cicatrix.engine.Runtime.token(rt)
+        defer cicatrix.engine.Token.close(move tok)
+        cicatrix.engine.Token.cancel(tok)
+        assert cicatrix.engine.Token.is_cancelled(tok)
+        let cancelled: Result<cicatrix.core.Value, cicatrix.core.Error> = g21_get_tok<G21Top>(snap, 7u64, tok)
+        assert g21_is_cancelled_result(cancelled)
+        let cancelled_by_id: Result<cicatrix.core.Value, cicatrix.core.Error> = try {
+            Result.Ok(cicatrix.engine.Snapshot.get_by_with_token(snap, g21_q("g21_top"), cicatrix.core.Key.from_u64(7u64), tok)?)
+        } catch {
+            e => Result.Err(e),
+        }
+        assert g21_is_cancelled_result(cancelled_by_id)
+        assert cicatrix.engine.Runtime.len(rt) == 1u64
+        assert cicatrix.engine.Snapshot.is_cancelled(snap) == false
+        let normal: cicatrix.core.Value = cicatrix.engine.Snapshot.get<G21Top>(snap, cicatrix.core.Key.from_u64(7u64))?
+        assert g21_as_u64(normal, 0u64) == 13u64
+        assert cicatrix.engine.Runtime.len(rt) == 4u64
+        assert cicatrix.engine.Runtime.stats(rt).cancels >= 1u64
+    }
+}
+
+test "gate G21: reusing a cancelled token stays cancelled while a fresh token succeeds" {
+    provide { std.sys.MemFs } {
+        let rt = cicatrix.engine.Runtime.new(cicatrix.engine.Options {})?
+        defer g21_close_rt(move rt)
+        let _ = g21_seed(mut rt)?
+        let snap: cicatrix.engine.Snapshot = cicatrix.engine.Runtime.snapshot(rt)?
+        defer cicatrix.engine.Snapshot.close(move snap)
+        let dead: cicatrix.engine.Token = cicatrix.engine.Runtime.token(rt)
+        defer cicatrix.engine.Token.close(move dead)
+        cicatrix.engine.Token.cancel(dead)
+        let first: Result<cicatrix.core.Value, cicatrix.core.Error> = g21_get_tok<G21Mid>(snap, 7u64, dead)
+        let second: Result<cicatrix.core.Value, cicatrix.core.Error> = g21_get_tok<G21Mid>(snap, 7u64, dead)
+        assert g21_is_cancelled_result(first)
+        assert g21_is_cancelled_result(second)
+        assert cicatrix.engine.Runtime.len(rt) == 1u64
+        assert cicatrix.engine.Token.is_cancelled(dead)
+        let fresh: cicatrix.engine.Token = cicatrix.engine.Runtime.token(rt)
+        defer cicatrix.engine.Token.close(move fresh)
+        let ok: Result<cicatrix.core.Value, cicatrix.core.Error> = g21_get_tok<G21Mid>(snap, 7u64, fresh)
+        match ok {
+            .Ok(v) => assert g21_as_u64(v, 0u64) == 12u64,
+            .Err(_) => assert false,
+        }
+        let ss: cicatrix.engine.SharedSnapshot = cicatrix.engine.Runtime.shared_snapshot(rt)?
+        let shared_ok: Result<cicatrix.core.Value, cicatrix.core.Error> = try {
+            Result.Ok(cicatrix.engine.SharedSnapshot.get_by_with_token(ss, g21_q("g21_mid"), cicatrix.core.Key.from_u64(7u64), fresh)?)
+        } catch {
+            e => Result.Err(e),
+        }
+        cicatrix.engine.SharedSnapshot.close(move ss)
+        match shared_ok {
+            .Ok(v) => assert g21_as_u64(v, 0u64) == 12u64,
+            .Err(_) => assert false,
+        }
+        assert cicatrix.engine.Token.is_cancelled(fresh) == false
+        assert cicatrix.engine.Runtime.len(rt) == 3u64
+    }
+}
+
+test "gate G21: another fiber cancels the token mid-chain and nested Db.get stops" {
+    provide { std.sys.MemFs, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let rt = cicatrix.engine.Runtime.new(cicatrix.engine.Options { event_capacity: 64u64 })?
+        defer g21_close_rt(move rt)
+        let _ = g21_seed(mut rt)?
+        let ss: cicatrix.engine.SharedSnapshot = cicatrix.engine.Runtime.shared_snapshot(rt)?
+        defer cicatrix.engine.SharedSnapshot.close(move ss)
+        let tok: cicatrix.engine.Token = cicatrix.engine.Runtime.token(rt)
+        defer cicatrix.engine.Token.close(move tok)
+        let total: u64 = g21_run_scope(ss, tok)
+        let events: Vec<cicatrix.obs.Event> = cicatrix.engine.Runtime.events(rt)
+        let entries: u64 = cicatrix.engine.Runtime.len(rt)
+        let cancels: u64 = cicatrix.engine.Runtime.stats(rt).cancels
+        let wait_exec: u64 = g21_count_will_execute(events, "g21_wait")
+        let leaf_exec: u64 = g21_count_will_execute(events, "g21_leaf")
+        assert total == 2u64
+        assert entries == 1u64
+        assert wait_exec == 1u64
+        assert leaf_exec == 0u64
+        assert cancels >= 1u64
+    }
+}
+
+test "gate G21: snapshot-level Runtime.cancel still cancels token calls and set revives fresh snapshots" {
+    provide { std.sys.MemFs } {
+        let rt = cicatrix.engine.Runtime.new(cicatrix.engine.Options {})?
+        defer g21_close_rt(move rt)
+        let input: cicatrix.core.QueryId = g21_seed(mut rt)?
+        cicatrix.engine.Runtime.cancel(rt)
+        let old_snap: cicatrix.engine.Snapshot = cicatrix.engine.Runtime.snapshot(rt)?
+        defer cicatrix.engine.Snapshot.close(move old_snap)
+        assert cicatrix.engine.Snapshot.is_cancelled(old_snap)
+        let old_tok: cicatrix.engine.Token = cicatrix.engine.Runtime.token(rt)
+        defer cicatrix.engine.Token.close(move old_tok)
+        let old_res: Result<cicatrix.core.Value, cicatrix.core.Error> = g21_get_tok<G21Top>(old_snap, 7u64, old_tok)
+        assert g21_is_cancelled_result(old_res)
+        let _ = cicatrix.engine.Runtime.set(mut rt, input, cicatrix.core.Key.from_u64(7u64), cicatrix.core.Value.from_u64(20u64))?
+        let fresh_snap: cicatrix.engine.Snapshot = cicatrix.engine.Runtime.snapshot(rt)?
+        defer cicatrix.engine.Snapshot.close(move fresh_snap)
+        assert cicatrix.engine.Snapshot.is_cancelled(fresh_snap) == false
+        let fresh_tok: cicatrix.engine.Token = cicatrix.engine.Runtime.token(rt)
+        defer cicatrix.engine.Token.close(move fresh_tok)
+        let fresh_res: Result<cicatrix.core.Value, cicatrix.core.Error> = g21_get_tok<G21Top>(fresh_snap, 7u64, fresh_tok)
+        match fresh_res {
+            .Ok(v) => assert g21_as_u64(v, 0u64) == 23u64,
+            .Err(_) => assert false,
+        }
+    }
+}

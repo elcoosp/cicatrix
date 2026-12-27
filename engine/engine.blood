@@ -131,6 +131,13 @@ pub struct Db {
     priv at: cicatrix.core.Stamp
     priv ctx: std.sync.Shared<std.sync.Mutex<ExecCtx>>
     priv defs: Vec<QueryDef>
+    priv token: Option<std.sync.Shared<std.sync.Atomic<bool>>>
+}
+
+/// A per-call cancellation handle. A host cancels one call and every query it triggers without
+/// cancelling the runtime or its snapshots; a cancelled token stays cancelled.
+pub struct Token {
+    priv flag: std.sync.Shared<std.sync.Atomic<bool>>
 }
 
 /// The outcome of a successful fetch.
@@ -774,6 +781,58 @@ priv fn do_cancel(world: std.sync.Shared<World>, now: cicatrix.core.Stamp, id: c
     true
 }
 
+priv fn token_cancelled(tok: Option<std.sync.Shared<std.sync.Atomic<bool>>>) -> bool {
+    if tok is .Some(h) {
+        return std.sync.Shared.with<std.sync.Atomic<bool>, bool>(h, |a: std.sync.Atomic<bool>| -> bool {
+            a.load(std.sync.Ordering.Acquire)
+        })
+    }
+    false
+}
+
+priv fn do_token_cancel(
+    world: std.sync.Shared<World>,
+    tok: Option<std.sync.Shared<std.sync.Atomic<bool>>>,
+    id: cicatrix.core.QueryId,
+    key: cicatrix.core.Key,
+) -> bool {
+    if !token_cancelled(tok) { return false }
+    stats_add(world, cell_shard(cell_hash(id, key.bytes.view_of())), 5u8, 1u64)
+    let cap: u64 = std.sync.Shared.with<World, u64>(world, |w: World| -> u64 { w.event_capacity })
+    if cap > 0u64 {
+        let fp: cicatrix.core.Fingerprint = cicatrix.core.fingerprint(key.bytes.view_of())
+        emit_cancel(world, id, fp)
+    }
+    true
+}
+
+priv fn do_call_cancel(
+    world: std.sync.Shared<World>,
+    tok: Option<std.sync.Shared<std.sync.Atomic<bool>>>,
+    now: cicatrix.core.Stamp,
+    id: cicatrix.core.QueryId,
+    key: cicatrix.core.Key,
+) -> bool {
+    if do_token_cancel(world, tok, id, key) { return true }
+    do_cancel(world, now, id, key)
+}
+
+priv fn share_token(
+    tok: Option<std.sync.Shared<std.sync.Atomic<bool>>>,
+) -> Option<std.sync.Shared<std.sync.Atomic<bool>>> {
+    if tok is .Some(h) {
+        return Option.Some(std.sync.Shared.share(h))
+    }
+    Option.None
+}
+
+priv fn release_token_opt(move tok: Option<std.sync.Shared<std.sync.Atomic<bool>>>) {
+    match tok {
+        .Some(h) => std.sync.Shared.release_atomic(move h),
+        .None => {},
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Fetch: understand, validate, execute.
 // ---------------------------------------------------------------------------------------------
@@ -796,13 +855,14 @@ priv fn finish_exec(
     durability: cicatrix.core.Durability,
     dep_rec: bool,
     value: cicatrix.core.Value,
+    tok: Option<std.sync.Shared<std.sync.Atomic<bool>>>,
 ) -> Result<Fetched, cicatrix.core.Error> {
     let key_fp: cicatrix.core.Fingerprint = cicatrix.core.fingerprint(key.bytes.view_of())
     let value_fp: cicatrix.core.Fingerprint = cicatrix.core.fingerprint(value.bytes.view_of())
     let bytes_a: Vec<u8> = value.bytes.clone()
     let bytes_b: Vec<u8> = value.bytes.clone()
     let deps: Vec<cicatrix.core.Dep> = ctx_pop(ctx, 0u64)
-    if cancel_now(world, now) {
+    if do_token_cancel(world, tok, id.clone(), key) || cancel_now(world, now) {
         stats_add(world, cell_shard(h), 5u8, 1u64)
         emit_cancel(world, id.clone(), key_fp)
         finish_flight_cell(world, h)
@@ -896,17 +956,25 @@ priv fn execute_owner(
     h: u64,
     dep_rec: bool,
     defs: Vec<QueryDef>,
+    tok: Option<std.sync.Shared<std.sync.Atomic<bool>>>,
 ) -> Fetched fails { cicatrix.core.Error } {
     ctx_push(ctx, h, id.clone())
+    if do_call_cancel(world, tok, now, id.clone(), key) {
+        let _ = ctx_pop(ctx, h)
+        finish_flight_cell(world, h)
+        fail .Cancelled
+    }
     let cap: u64 = std.sync.Shared.with<World, u64>(world, |w: World| -> u64 { w.event_capacity })
     if cap > 0u64 {
         let fp: cicatrix.core.Fingerprint = cicatrix.core.fingerprint(key.bytes.view_of())
         emit_will_execute(world, id.clone(), fp)
     }
-    let db: Db = Db { world: std.sync.Shared.share(world), at: now, ctx: std.sync.Shared.share(ctx), defs: defs.clone() }
+    let db_tok: Option<std.sync.Shared<std.sync.Atomic<bool>>> = share_token(tok)
+    let db: Db = Db { world: std.sync.Shared.share(world), at: now, ctx: std.sync.Shared.share(ctx), defs: defs.clone(), token: db_tok }
     let f0: (fn(Db, cicatrix.core.Key) -> Result<cicatrix.core.Value, cicatrix.core.Error>) = fb.func
     let res: Result<cicatrix.core.Value, cicatrix.core.Error> = f0(db, key)
     let res_owned: Result<cicatrix.core.Value, cicatrix.core.Error> = res.clone()
+    release_token_opt(move db.token)
     release_world(move db.world)
     std.sync.Shared.release_mutex(move db.ctx)
     match res_owned {
@@ -921,7 +989,7 @@ priv fn execute_owner(
             fail e
         },
         .Ok(value) => {
-            let ret: Result<Fetched, cicatrix.core.Error> = finish_exec(world, ctx, now, id, key, h, spec.durability, dep_rec, value)
+            let ret: Result<Fetched, cicatrix.core.Error> = finish_exec(world, ctx, now, id, key, h, spec.durability, dep_rec, value, tok)
             match ret {
                 .Ok(f) => f,
                 .Err(e) => fail e,
@@ -938,9 +1006,10 @@ priv fn dep_validate(
     now: cicatrix.core.Stamp,
     dep: cicatrix.core.Dep,
     epoch: u64,
+    tok: Option<std.sync.Shared<std.sync.Atomic<bool>>>,
 ) -> (Fetched, bool) fails { cicatrix.core.Error } {
     let slot: cicatrix.core.Slot = cicatrix.core.Slot { query: dep.query.clone(), key: dep.key }
-    if cancel_now(world, now) {
+    if token_cancelled(tok) || cancel_now(world, now) {
         fail .Cancelled
     }
     let is_input: bool = std.sync.Shared.with<World, bool>(world, |w: World| -> bool {
@@ -965,7 +1034,7 @@ priv fn dep_validate(
         },
         .Recompute { .. } => (Fetched { value: Vec.new<u8>(), changed_at: now, key_fp: dep.key }, true),
         .Suspect { slot: s3, .. } => {
-            let st: Result<SlotState, cicatrix.core.Error> = validate_slot_deep(world, now, s3.clone(), epoch, 0u64)
+            let st: Result<SlotState, cicatrix.core.Error> = validate_slot_deep(world, now, s3.clone(), epoch, 0u64, tok)
             match st {
                 .Ok(SlotState.At { changed_at }) => (Fetched { value: Vec.new<u8>(), changed_at: changed_at, key_fp: dep.key }, false),
                 .Ok(SlotState.Exec) => (Fetched { value: Vec.new<u8>(), changed_at: now, key_fp: dep.key }, true),
@@ -988,6 +1057,7 @@ priv fn dep_fetch(
     dep: cicatrix.core.Dep,
     defs: Vec<QueryDef>,
     epoch: u64,
+    tok: Option<std.sync.Shared<std.sync.Atomic<bool>>>,
 ) -> (Fetched, bool) fails { cicatrix.core.Error } {
     let bytes_opt: Option<Vec<u8>> = std.sync.Shared.with<World, Option<Vec<u8>>>(world, |w: World| -> Option<Vec<u8>> {
         std.sync.Shared.with_mutex<Shard, Option<Vec<u8>>>(w.shards[slot_shard(cicatrix.core.Slot { query: dep.query.clone(), key: dep.key })], |mut sh: Shard| -> Option<Vec<u8>> {
@@ -999,16 +1069,16 @@ priv fn dep_fetch(
             let key: cicatrix.core.Key = cicatrix.core.Key.new(b)
             let qd_opt: Option<QueryDef> = find_def(defs, dep.query.clone())
             match qd_opt {
-                .Some(qd) => (fetch_cell(world, ctx, now, qd.id, qd.spec, qd.compute, key, false, defs, epoch, Option.None, false)?, false),
+                .Some(qd) => (fetch_cell(world, ctx, now, qd.id, qd.spec, qd.compute, key, false, defs, epoch, Option.None, false, tok)?, false),
                 .None => {
                     let _ = key
-                    dep_validate(world, now, dep.clone(), epoch)?
+                    dep_validate(world, now, dep.clone(), epoch, tok)?
                 },
             }
         },
         .None => {
             let slot: cicatrix.core.Slot = cicatrix.core.Slot { query: dep.query.clone(), key: dep.key }
-            if cancel_now(world, now) {
+            if token_cancelled(tok) || cancel_now(world, now) {
                 fail .Cancelled
             }
             let is_input: bool = std.sync.Shared.with<World, bool>(world, |w: World| -> bool {
@@ -1030,7 +1100,7 @@ priv fn dep_fetch(
                 },
                 .Recompute { .. } => (Fetched { value: Vec.new<u8>(), changed_at: now, key_fp: dep.key }, true),
                 .Suspect { slot: s3, .. } => {
-                    let st: Result<SlotState, cicatrix.core.Error> = validate_slot_deep(world, now, s3.clone(), epoch, 0u64)
+                    let st: Result<SlotState, cicatrix.core.Error> = validate_slot_deep(world, now, s3.clone(), epoch, 0u64, tok)
                     match st {
                         .Ok(SlotState.At { changed_at }) => (Fetched { value: Vec.new<u8>(), changed_at: changed_at, key_fp: dep.key }, false),
                         .Ok(SlotState.Exec) => (Fetched { value: Vec.new<u8>(), changed_at: now, key_fp: dep.key }, true),
@@ -1215,6 +1285,7 @@ priv fn fetch_cell(
     epoch: u64,
     hint: Option<cicatrix.core.Slot>,
     hint_done: bool,
+    tok: Option<std.sync.Shared<std.sync.Atomic<bool>>>,
 ) -> Fetched fails { cicatrix.core.Error } {
     let h: u64 = cell_hash(id.clone(), key.bytes.view_of())
     let csi: u64 = cell_shard(h)
@@ -1229,7 +1300,7 @@ priv fn fetch_cell(
             emit_cycle(world, id.clone(), cicatrix.core.fingerprint(key.bytes.view_of()))
             fail .Cycle { path: path }
         }
-        if do_cancel(world, now, id.clone(), key) {
+        if do_call_cancel(world, tok, now, id.clone(), key) {
             fail .Cancelled
         }
         let slot_use: Option<cicatrix.core.Slot> = match hint.clone() {
@@ -1275,9 +1346,9 @@ priv fn fetch_cell(
                     let slot0: cicatrix.core.Slot = slot.clone()
                     let moved: bool = for d in deps_owned {
                         if d.changed_at > since0 { break true }
-                        let dep_state = dep_fetch(world, ctx, now, d.clone(), defs.clone(), epoch)?
+                        let dep_state = dep_fetch(world, ctx, now, d.clone(), defs.clone(), epoch, tok)?
                         if dep_state.1 { break true }
-                        if do_cancel(world, now, id.clone(), key) {
+                        if do_call_cancel(world, tok, now, id.clone(), key) {
                             fail .Cancelled
                         }
                         let dslot: cicatrix.core.Slot = cicatrix.core.Slot { query: d.query.clone(), key: d.key }
@@ -1288,7 +1359,7 @@ priv fn fetch_cell(
                         force_exec = true
                         continue
                     }
-                    let vres: Result<Fetched, cicatrix.core.Error> = validate_entry(world, now, slot0.clone(), id.clone())
+                    let vres: Result<Fetched, cicatrix.core.Error> = validate_entry(world, now, slot0.clone(), id.clone(), tok)
                     match vres {
                         .Ok(f) => {
                             emit_validate(world, id.clone(), slot0.key, now)
@@ -1332,7 +1403,7 @@ priv fn fetch_cell(
                         fail .UnknownQuery { query: id.clone() }
                     },
                     .Some(func) => {
-                        let f: Fetched = execute_owner(world, ctx, now, id.clone(), spec, FnBox { func: func.clone() }, key.clone(), h, dep_rec, defs)?
+                        let f: Fetched = execute_owner(world, ctx, now, id.clone(), spec, FnBox { func: func.clone() }, key.clone(), h, dep_rec, defs, tok)?
                         return f
                     },
                 }
@@ -1349,8 +1420,9 @@ priv fn validate_slot_deep(
     slot: cicatrix.core.Slot,
     epoch: u64,
     depth: u64,
+    tok: Option<std.sync.Shared<std.sync.Atomic<bool>>>,
 ) -> Result<SlotState, cicatrix.core.Error> {
-    if cancel_now(world, now) {
+    if token_cancelled(tok) || cancel_now(world, now) {
         return Result.Err(cicatrix.core.Error.Cancelled)
     }
     if depth > 512u64 {
@@ -1383,7 +1455,7 @@ priv fn validate_slot_deep(
             let moved: bool = for d in deps.clone() {
                 if d.changed_at > since { break true }
                 let dslot: cicatrix.core.Slot = cicatrix.core.Slot { query: d.query.clone(), key: d.key }
-                let child: SlotState = validate_slot_deep(world, now, dslot, epoch, depth + 1u64)?
+                let child: SlotState = validate_slot_deep(world, now, dslot, epoch, depth + 1u64, tok)?
                 match child {
                     .Exec => break true,
                     .At { changed_at } => {
@@ -1394,7 +1466,7 @@ priv fn validate_slot_deep(
             if moved {
                 return Result.Ok(SlotState.Exec)
             }
-            let vres: Result<Fetched, cicatrix.core.Error> = validate_entry(world, now, sslot.clone(), sslot.query.clone())
+            let vres: Result<Fetched, cicatrix.core.Error> = validate_entry(world, now, sslot.clone(), sslot.query.clone(), tok)
             match vres {
                 .Ok(f) => {
                     emit_validate(world, sslot.query.clone(), sslot.key, now)
@@ -1420,8 +1492,9 @@ priv fn validate_entry(
     now: cicatrix.core.Stamp,
     slot: cicatrix.core.Slot,
     id: cicatrix.core.QueryId,
+    tok: Option<std.sync.Shared<std.sync.Atomic<bool>>>,
 ) -> Result<Fetched, cicatrix.core.Error> {
-    if cancel_now(world, now) {
+    if token_cancelled(tok) || cancel_now(world, now) {
         stats_add(world, slot_shard(slot.clone()), 5u8, 1u64)
         emit_cancel(world, id, slot.key)
         return Result.Err(cicatrix.core.Error.Cancelled)
@@ -1456,6 +1529,60 @@ priv enum TopCell {
 }
 
 priv fn top_hit(
+    world: std.sync.Shared<World>,
+    now: cicatrix.core.Stamp,
+    id: cicatrix.core.QueryId,
+    spec: cicatrix.core.Spec,
+    key: cicatrix.core.Key,
+    tok: Option<std.sync.Shared<std.sync.Atomic<bool>>>,
+) -> HitStep {
+    if tok is .Some(_) {
+        if do_call_cancel(world, tok, now, id.clone(), key) {
+            return HitStep.Cancel
+        }
+    } else if do_cancel(world, now, id.clone(), key) {
+        return HitStep.Cancel
+    }
+    let h: u64 = cell_hash(id.clone(), key.bytes.view_of())
+    let csi: u64 = cell_shard(h)
+    let is_input: bool = spec.kind == .Input
+    let step: TopCell = std.sync.Shared.with<World, TopCell>(world, |w: World| -> TopCell {
+        std.sync.Shared.with_mutex<Shard, TopCell>(w.shards[csi], |mut sh: Shard| -> TopCell {
+            match index_find(sh, id.clone(), key.bytes.view_of(), h) {
+                .None => TopCell.NoIndex,
+                .Some(slot) => {
+                    match cicatrix.memo.Table.peek_view(sh.table, slot.clone()) {
+                        .Some(e) => {
+                            if e.changed_at <= now && (is_input || e.verified_at >= now) {
+                                sh.st.hits = sh.st.hits + 1u64
+                                TopCell.Hit { value: e.value.clone() }
+                            } else {
+                                TopCell.Miss { slot: slot.clone() }
+                            }
+                        },
+                        .None => TopCell.Miss { slot: slot.clone() },
+                    }
+                },
+            }
+        })
+    })
+    match step {
+        .Hit { value } => HitStep.Hit { value: value },
+        .Miss { slot } => HitStep.Miss { slot: Option.Some(slot), indexed: true },
+        .NoIndex => {
+            if has_unindexed(world) {
+                match migrate_restored(world, csi, h, id, key) {
+                    .Some(slot) => HitStep.Miss { slot: Option.Some(slot), indexed: true },
+                    .None => HitStep.Miss { slot: Option.None, indexed: true },
+                }
+            } else {
+                HitStep.Miss { slot: Option.None, indexed: true }
+            }
+        },
+    }
+}
+
+priv fn top_hit_plain(
     world: std.sync.Shared<World>,
     now: cicatrix.core.Stamp,
     id: cicatrix.core.QueryId,
@@ -1515,10 +1642,11 @@ priv fn slow_get(
     epoch: u64,
     hint: Option<cicatrix.core.Slot>,
     hint_done: bool,
+    tok: Option<std.sync.Shared<std.sync.Atomic<bool>>>,
 ) -> cicatrix.core.Value fails { cicatrix.core.Error } {
     let ctx: std.sync.Shared<std.sync.Mutex<ExecCtx>> = ctx_new()
     let res: Result<Fetched, cicatrix.core.Error> = try {
-        Result.Ok(fetch_cell(world, ctx, now, id, spec, func_opt, key, false, defs, epoch, hint, hint_done)?)
+        Result.Ok(fetch_cell(world, ctx, now, id, spec, func_opt, key, false, defs, epoch, hint, hint_done, tok)?)
     } catch {
         e => Result.Err(e)
     }
@@ -2165,21 +2293,112 @@ pub fn cicatrix.engine.Runtime.close(move rt: Runtime) -> u64 needs { std.sys.Fs
 // Snapshot and Db API.
 // ---------------------------------------------------------------------------------------------
 
-pub fn cicatrix.engine.Snapshot.get<Q: Query>(snap: Snapshot, key: cicatrix.core.Key) -> cicatrix.core.Value fails { cicatrix.core.Error } {
+pub fn cicatrix.engine.Runtime.token(rt: Runtime) -> Token {
+    let _ = rt
+    Token { flag: std.sync.Shared.new_atomic<bool>(false) }
+}
+
+pub fn cicatrix.engine.Token.cancel(token: Token) {
+    std.sync.Shared.with<std.sync.Atomic<bool>, ()>(token.flag, |a: std.sync.Atomic<bool>| -> () {
+        a.store(true, std.sync.Ordering.Release)
+    })
+}
+
+pub fn cicatrix.engine.Token.is_cancelled(token: Token) -> bool {
+    std.sync.Shared.with<std.sync.Atomic<bool>, bool>(token.flag, |a: std.sync.Atomic<bool>| -> bool {
+        a.load(std.sync.Ordering.Acquire)
+    })
+}
+
+pub fn cicatrix.engine.Token.close(move token: Token) {
+    std.sync.Shared.release_atomic(move token.flag)
+}
+
+priv fn snapshot_get_q_tok<Q: Query>(
+    snap: Snapshot,
+    key: cicatrix.core.Key,
+    tok: Option<std.sync.Shared<std.sync.Atomic<bool>>>,
+) -> cicatrix.core.Value fails { cicatrix.core.Error } {
     let spec: cicatrix.core.Spec = Q.spec()
     let id: cicatrix.core.QueryId = cicatrix.core.QueryId { name: spec.name.clone(), version: spec.version }
     match find_def(snap.defs, id.clone()) {
         .None => fail .UnknownQuery { query: id.clone() },
         .Some(qd) => {
-            let hint: Option<cicatrix.core.Slot> = match top_hit(snap.world, snap.at, id.clone(), qd.spec.clone(), key) {
+            let hint: Option<cicatrix.core.Slot> = match top_hit(snap.world, snap.at, id.clone(), qd.spec.clone(), key, tok) {
                 .Hit { value } => return cicatrix.core.Value.new(value),
                 .Cancel => fail .Cancelled,
                 .Miss { slot, indexed } => { let _ = indexed; slot },
             }
             let epoch: u64 = std.sync.Shared.with<World, u64>(snap.world, |w: World| -> u64 { w.epoch })
             let func: (fn(Db, cicatrix.core.Key) -> Result<cicatrix.core.Value, cicatrix.core.Error>) = { db: Db, k2: cicatrix.core.Key => call_query<Q>(db, k2) }
-            slow_get(snap.world, snap.at, id, qd.spec, Option.Some(func), key, snap.defs, epoch, hint, true)?
+            slow_get(snap.world, snap.at, id, qd.spec, Option.Some(func), key, snap.defs, epoch, hint, true, tok)?
         },
+    }
+}
+
+priv fn snapshot_get_by_tok(
+    snap: Snapshot,
+    id: cicatrix.core.QueryId,
+    key: cicatrix.core.Key,
+    tok: Option<std.sync.Shared<std.sync.Atomic<bool>>>,
+) -> cicatrix.core.Value fails { cicatrix.core.Error } {
+    let qd_opt: Option<QueryDef> = find_def(snap.defs, id.clone())
+    let qd: QueryDef = match qd_opt {
+        .Some(d) => d,
+        .None => fail .UnknownQuery { query: id.clone() },
+    }
+    let hint: Option<cicatrix.core.Slot> = match top_hit(snap.world, snap.at, id.clone(), qd.spec.clone(), key, tok) {
+        .Hit { value } => return cicatrix.core.Value.new(value),
+        .Cancel => fail .Cancelled,
+        .Miss { slot, indexed } => { let _ = indexed; slot },
+    }
+    let epoch: u64 = std.sync.Shared.with<World, u64>(snap.world, |w: World| -> u64 { w.epoch })
+    slow_get(snap.world, snap.at, id, qd.spec, qd.compute, key, snap.defs, epoch, hint, true, tok)?
+}
+
+pub fn cicatrix.engine.Snapshot.get<Q: Query>(snap: Snapshot, key: cicatrix.core.Key) -> cicatrix.core.Value fails { cicatrix.core.Error } {
+    let spec: cicatrix.core.Spec = Q.spec()
+    let id: cicatrix.core.QueryId = cicatrix.core.QueryId { name: spec.name.clone(), version: spec.version }
+    match find_def(snap.defs, id.clone()) {
+        .None => fail .UnknownQuery { query: id.clone() },
+        .Some(qd) => {
+            let hint: Option<cicatrix.core.Slot> = match top_hit_plain(snap.world, snap.at, id.clone(), qd.spec.clone(), key) {
+                .Hit { value } => return cicatrix.core.Value.new(value),
+                .Cancel => fail .Cancelled,
+                .Miss { slot, indexed } => { let _ = indexed; slot },
+            }
+            let tok: Option<std.sync.Shared<std.sync.Atomic<bool>>> = Option.None
+            let epoch: u64 = std.sync.Shared.with<World, u64>(snap.world, |w: World| -> u64 { w.epoch })
+            let func: (fn(Db, cicatrix.core.Key) -> Result<cicatrix.core.Value, cicatrix.core.Error>) = { db: Db, k2: cicatrix.core.Key => call_query<Q>(db, k2) }
+            let res: Result<cicatrix.core.Value, cicatrix.core.Error> = try {
+                Result.Ok(slow_get(snap.world, snap.at, id, qd.spec, Option.Some(func), key, snap.defs, epoch, hint, true, tok)?)
+            } catch {
+                e => Result.Err(e)
+            }
+            release_token_opt(move tok)
+            match res {
+                .Ok(v) => v,
+                .Err(e) => fail e,
+            }
+        },
+    }
+}
+
+pub fn cicatrix.engine.Snapshot.get_with_token<Q: Query>(
+    snap: Snapshot,
+    key: cicatrix.core.Key,
+    token: Token,
+) -> cicatrix.core.Value fails { cicatrix.core.Error } {
+    let tok: Option<std.sync.Shared<std.sync.Atomic<bool>>> = Option.Some(std.sync.Shared.share(token.flag))
+    let res: Result<cicatrix.core.Value, cicatrix.core.Error> = try {
+        Result.Ok(snapshot_get_q_tok<Q>(snap, key, tok)?)
+    } catch {
+        e => Result.Err(e)
+    }
+    release_token_opt(move tok)
+    match res {
+        .Ok(v) => v,
+        .Err(e) => fail e,
     }
 }
 
@@ -2189,13 +2408,42 @@ pub fn cicatrix.engine.Snapshot.get_by(snap: Snapshot, id: cicatrix.core.QueryId
         .Some(d) => d,
         .None => fail .UnknownQuery { query: id.clone() },
     }
-    let hint: Option<cicatrix.core.Slot> = match top_hit(snap.world, snap.at, id.clone(), qd.spec.clone(), key) {
+    let hint: Option<cicatrix.core.Slot> = match top_hit_plain(snap.world, snap.at, id.clone(), qd.spec.clone(), key) {
         .Hit { value } => return cicatrix.core.Value.new(value),
         .Cancel => fail .Cancelled,
         .Miss { slot, indexed } => { let _ = indexed; slot },
     }
+    let tok: Option<std.sync.Shared<std.sync.Atomic<bool>>> = Option.None
     let epoch: u64 = std.sync.Shared.with<World, u64>(snap.world, |w: World| -> u64 { w.epoch })
-    slow_get(snap.world, snap.at, id, qd.spec, qd.compute, key, snap.defs, epoch, hint, true)?
+    let res: Result<cicatrix.core.Value, cicatrix.core.Error> = try {
+        Result.Ok(slow_get(snap.world, snap.at, id, qd.spec, qd.compute, key, snap.defs, epoch, hint, true, tok)?)
+    } catch {
+        e => Result.Err(e)
+    }
+    release_token_opt(move tok)
+    match res {
+        .Ok(v) => v,
+        .Err(e) => fail e,
+    }
+}
+
+pub fn cicatrix.engine.Snapshot.get_by_with_token(
+    snap: Snapshot,
+    id: cicatrix.core.QueryId,
+    key: cicatrix.core.Key,
+    token: Token,
+) -> cicatrix.core.Value fails { cicatrix.core.Error } {
+    let tok: Option<std.sync.Shared<std.sync.Atomic<bool>>> = Option.Some(std.sync.Shared.share(token.flag))
+    let res: Result<cicatrix.core.Value, cicatrix.core.Error> = try {
+        Result.Ok(snapshot_get_by_tok(snap, id, key, tok)?)
+    } catch {
+        e => Result.Err(e)
+    }
+    release_token_opt(move tok)
+    match res {
+        .Ok(v) => v,
+        .Err(e) => fail e,
+    }
 }
 
 pub fn cicatrix.engine.Snapshot.revision(snap: Snapshot) -> cicatrix.core.Stamp { snap.at }
@@ -2213,8 +2461,8 @@ pub fn cicatrix.engine.Db.get<Q: Query>(db: Db, key: cicatrix.core.Key) -> cicat
     let id: cicatrix.core.QueryId = cicatrix.core.QueryId { name: spec.name.clone(), version: spec.version }
     let func: (fn(Db, cicatrix.core.Key) -> Result<cicatrix.core.Value, cicatrix.core.Error>) = { d2: Db, k2: cicatrix.core.Key => call_query<Q>(d2, k2) }
     let epoch: u64 = std.sync.Shared.with<World, u64>(db.world, |w: World| -> u64 { w.epoch })
-    let fetched: Fetched = fetch_cell(db.world, db.ctx, db.at, id.clone(), spec, Option.Some(func), key, true, db.defs, epoch, Option.None, false)?
-    if do_cancel(db.world, db.at, id, key) {
+    let fetched: Fetched = fetch_cell(db.world, db.ctx, db.at, id.clone(), spec, Option.Some(func), key, true, db.defs, epoch, Option.None, false, db.token)?
+    if do_call_cancel(db.world, db.token, db.at, id, key) {
         fail .Cancelled
     }
     cicatrix.core.Value.new(fetched.value)
@@ -2239,14 +2487,18 @@ pub fn cicatrix.engine.Db.get_by(db: Db, id: cicatrix.core.QueryId, key: cicatri
         .None => Option.None,
     }
     let epoch: u64 = std.sync.Shared.with<World, u64>(db.world, |w: World| -> u64 { w.epoch })
-    let fetched: Fetched = fetch_cell(db.world, db.ctx, db.at, id.clone(), spec, func_opt, key, true, db.defs, epoch, Option.None, false)?
-    if do_cancel(db.world, db.at, id, key) {
+    let fetched: Fetched = fetch_cell(db.world, db.ctx, db.at, id.clone(), spec, func_opt, key, true, db.defs, epoch, Option.None, false, db.token)?
+    if do_call_cancel(db.world, db.token, db.at, id, key) {
         fail .Cancelled
     }
     cicatrix.core.Value.new(fetched.value)
 }
 
 pub fn cicatrix.engine.Db.revision(db: Db) -> cicatrix.core.Stamp { db.at }
+
+pub fn cicatrix.engine.Db.is_cancelled(db: Db) -> bool {
+    token_cancelled(db.token) || cancel_now(db.world, db.at)
+}
 
 pub fn cicatrix.engine.Runtime.shared_snapshot(rt: Runtime) -> SharedSnapshot fails { cicatrix.core.Error } {
     let at: cicatrix.core.Stamp = std.sync.Shared.with<World, cicatrix.core.Stamp>(rt.world, |w: World| -> cicatrix.core.Stamp {
@@ -2261,7 +2513,11 @@ pub fn cicatrix.engine.Snapshot.shared_snapshot(snap: Snapshot) -> SharedSnapsho
     SharedSnapshot { world: std.sync.Shared.share(snap.world), at: snap.at, specs: snapshot_specs(snap.world) }
 }
 
-pub fn cicatrix.engine.SharedSnapshot.get<Q: Query>(ss: SharedSnapshot, key: cicatrix.core.Key) -> cicatrix.core.Value fails { cicatrix.core.Error } {
+priv fn shared_get_q_tok<Q: Query>(
+    ss: SharedSnapshot,
+    key: cicatrix.core.Key,
+    tok: Option<std.sync.Shared<std.sync.Atomic<bool>>>,
+) -> cicatrix.core.Value fails { cicatrix.core.Error } {
     let spec: cicatrix.core.Spec = Q.spec()
     let id: cicatrix.core.QueryId = cicatrix.core.QueryId { name: spec.name.clone(), version: spec.version }
     let spec_opt: Option<cicatrix.core.Spec> = find_spec(ss.specs, id.clone())
@@ -2269,7 +2525,7 @@ pub fn cicatrix.engine.SharedSnapshot.get<Q: Query>(ss: SharedSnapshot, key: cic
         .Some(sp) => sp,
         .None => fail .UnknownQuery { query: id.clone() },
     }
-    let hint: Option<cicatrix.core.Slot> = match top_hit(ss.world, ss.at, id.clone(), declared.clone(), key) {
+    let hint: Option<cicatrix.core.Slot> = match top_hit(ss.world, ss.at, id.clone(), declared.clone(), key, tok) {
         .Hit { value } => return cicatrix.core.Value.new(value),
         .Cancel => fail .Cancelled,
         .Miss { slot, indexed } => { let _ = indexed; slot },
@@ -2278,7 +2534,7 @@ pub fn cicatrix.engine.SharedSnapshot.get<Q: Query>(ss: SharedSnapshot, key: cic
     let ctx: std.sync.Shared<std.sync.Mutex<ExecCtx>> = ctx_new()
     let func: (fn(Db, cicatrix.core.Key) -> Result<cicatrix.core.Value, cicatrix.core.Error>) = { d2: Db, k2: cicatrix.core.Key => call_query<Q>(d2, k2) }
     let res: Result<Fetched, cicatrix.core.Error> = try {
-        Result.Ok(fetch_cell(ss.world, ctx, ss.at, id, declared, Option.Some(func), key, false, Vec.new<QueryDef>(), epoch, hint, true)?)
+        Result.Ok(fetch_cell(ss.world, ctx, ss.at, id, declared, Option.Some(func), key, false, Vec.new<QueryDef>(), epoch, hint, true, tok)?)
     } catch {
         e => Result.Err(e)
     }
@@ -2289,13 +2545,18 @@ pub fn cicatrix.engine.SharedSnapshot.get<Q: Query>(ss: SharedSnapshot, key: cic
     }
 }
 
-pub fn cicatrix.engine.SharedSnapshot.get_by(ss: SharedSnapshot, id: cicatrix.core.QueryId, key: cicatrix.core.Key) -> cicatrix.core.Value fails { cicatrix.core.Error } {
+priv fn shared_get_by_tok(
+    ss: SharedSnapshot,
+    id: cicatrix.core.QueryId,
+    key: cicatrix.core.Key,
+    tok: Option<std.sync.Shared<std.sync.Atomic<bool>>>,
+) -> cicatrix.core.Value fails { cicatrix.core.Error } {
     let spec_opt: Option<cicatrix.core.Spec> = find_spec(ss.specs, id.clone())
     let spec: cicatrix.core.Spec = match spec_opt {
         .Some(sp) => sp,
         .None => fail .UnknownQuery { query: id.clone() },
     }
-    let hint: Option<cicatrix.core.Slot> = match top_hit(ss.world, ss.at, id.clone(), spec.clone(), key) {
+    let hint: Option<cicatrix.core.Slot> = match top_hit(ss.world, ss.at, id.clone(), spec.clone(), key, tok) {
         .Hit { value } => return cicatrix.core.Value.new(value),
         .Cancel => fail .Cancelled,
         .Miss { slot, indexed } => { let _ = indexed; slot },
@@ -2303,13 +2564,107 @@ pub fn cicatrix.engine.SharedSnapshot.get_by(ss: SharedSnapshot, id: cicatrix.co
     let epoch: u64 = std.sync.Shared.with<World, u64>(ss.world, |w: World| -> u64 { w.epoch })
     let ctx: std.sync.Shared<std.sync.Mutex<ExecCtx>> = ctx_new()
     let res: Result<Fetched, cicatrix.core.Error> = try {
-        Result.Ok(fetch_cell(ss.world, ctx, ss.at, id, spec, Option.None, key, false, Vec.new<QueryDef>(), epoch, hint, true)?)
+        Result.Ok(fetch_cell(ss.world, ctx, ss.at, id, spec, Option.None, key, false, Vec.new<QueryDef>(), epoch, hint, true, tok)?)
     } catch {
         e => Result.Err(e)
     }
     std.sync.Shared.release_mutex(move ctx)
     match res {
         .Ok(f) => cicatrix.core.Value.new(f.value),
+        .Err(e) => fail e,
+    }
+}
+
+pub fn cicatrix.engine.SharedSnapshot.get<Q: Query>(ss: SharedSnapshot, key: cicatrix.core.Key) -> cicatrix.core.Value fails { cicatrix.core.Error } {
+    let spec: cicatrix.core.Spec = Q.spec()
+    let id: cicatrix.core.QueryId = cicatrix.core.QueryId { name: spec.name.clone(), version: spec.version }
+    let spec_opt: Option<cicatrix.core.Spec> = find_spec(ss.specs, id.clone())
+    let declared: cicatrix.core.Spec = match spec_opt {
+        .Some(sp) => sp,
+        .None => fail .UnknownQuery { query: id.clone() },
+    }
+    let hint: Option<cicatrix.core.Slot> = match top_hit_plain(ss.world, ss.at, id.clone(), declared.clone(), key) {
+        .Hit { value } => return cicatrix.core.Value.new(value),
+        .Cancel => fail .Cancelled,
+        .Miss { slot, indexed } => { let _ = indexed; slot },
+    }
+    let tok: Option<std.sync.Shared<std.sync.Atomic<bool>>> = Option.None
+    let epoch: u64 = std.sync.Shared.with<World, u64>(ss.world, |w: World| -> u64 { w.epoch })
+    let ctx: std.sync.Shared<std.sync.Mutex<ExecCtx>> = ctx_new()
+    let func: (fn(Db, cicatrix.core.Key) -> Result<cicatrix.core.Value, cicatrix.core.Error>) = { d2: Db, k2: cicatrix.core.Key => call_query<Q>(d2, k2) }
+    let res: Result<Fetched, cicatrix.core.Error> = try {
+        Result.Ok(fetch_cell(ss.world, ctx, ss.at, id, declared, Option.Some(func), key, false, Vec.new<QueryDef>(), epoch, hint, true, tok)?)
+    } catch {
+        e => Result.Err(e)
+    }
+    std.sync.Shared.release_mutex(move ctx)
+    release_token_opt(move tok)
+    match res {
+        .Ok(f) => cicatrix.core.Value.new(f.value),
+        .Err(e) => fail e,
+    }
+}
+
+pub fn cicatrix.engine.SharedSnapshot.get_with_token<Q: Query>(
+    ss: SharedSnapshot,
+    key: cicatrix.core.Key,
+    token: Token,
+) -> cicatrix.core.Value fails { cicatrix.core.Error } {
+    let tok: Option<std.sync.Shared<std.sync.Atomic<bool>>> = Option.Some(std.sync.Shared.share(token.flag))
+    let res: Result<cicatrix.core.Value, cicatrix.core.Error> = try {
+        Result.Ok(shared_get_q_tok<Q>(ss, key, tok)?)
+    } catch {
+        e => Result.Err(e)
+    }
+    release_token_opt(move tok)
+    match res {
+        .Ok(v) => v,
+        .Err(e) => fail e,
+    }
+}
+
+pub fn cicatrix.engine.SharedSnapshot.get_by(ss: SharedSnapshot, id: cicatrix.core.QueryId, key: cicatrix.core.Key) -> cicatrix.core.Value fails { cicatrix.core.Error } {
+    let spec_opt: Option<cicatrix.core.Spec> = find_spec(ss.specs, id.clone())
+    let spec: cicatrix.core.Spec = match spec_opt {
+        .Some(sp) => sp,
+        .None => fail .UnknownQuery { query: id.clone() },
+    }
+    let hint: Option<cicatrix.core.Slot> = match top_hit_plain(ss.world, ss.at, id.clone(), spec.clone(), key) {
+        .Hit { value } => return cicatrix.core.Value.new(value),
+        .Cancel => fail .Cancelled,
+        .Miss { slot, indexed } => { let _ = indexed; slot },
+    }
+    let tok: Option<std.sync.Shared<std.sync.Atomic<bool>>> = Option.None
+    let epoch: u64 = std.sync.Shared.with<World, u64>(ss.world, |w: World| -> u64 { w.epoch })
+    let ctx: std.sync.Shared<std.sync.Mutex<ExecCtx>> = ctx_new()
+    let res: Result<Fetched, cicatrix.core.Error> = try {
+        Result.Ok(fetch_cell(ss.world, ctx, ss.at, id, spec, Option.None, key, false, Vec.new<QueryDef>(), epoch, hint, true, tok)?)
+    } catch {
+        e => Result.Err(e)
+    }
+    std.sync.Shared.release_mutex(move ctx)
+    release_token_opt(move tok)
+    match res {
+        .Ok(f) => cicatrix.core.Value.new(f.value),
+        .Err(e) => fail e,
+    }
+}
+
+pub fn cicatrix.engine.SharedSnapshot.get_by_with_token(
+    ss: SharedSnapshot,
+    id: cicatrix.core.QueryId,
+    key: cicatrix.core.Key,
+    token: Token,
+) -> cicatrix.core.Value fails { cicatrix.core.Error } {
+    let tok: Option<std.sync.Shared<std.sync.Atomic<bool>>> = Option.Some(std.sync.Shared.share(token.flag))
+    let res: Result<cicatrix.core.Value, cicatrix.core.Error> = try {
+        Result.Ok(shared_get_by_tok(ss, id, key, tok)?)
+    } catch {
+        e => Result.Err(e)
+    }
+    release_token_opt(move tok)
+    match res {
+        .Ok(v) => v,
         .Err(e) => fail e,
     }
 }
