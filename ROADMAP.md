@@ -28,6 +28,7 @@ rows:
   - id: R14 status: done  gate: G14 deps: [R13]                   est_agent_days: 3    lane: hardening
   - id: R15 status: done  gate: G15 deps: [R13]                   est_agent_days: 1    lane: docs
   - id: R16 status: done  gate: G16 deps: [R13]                   est_agent_days: 2    lane: disk-hardening
+  - id: R17 status: todo  gate: G17 deps: [R14]                   est_agent_days: 1    lane: timing
 ```
 
 Status vocabulary: `todo` → `active` → `gated` (gate green, waiting on review) → `done`; `blocked: <reason>`
@@ -75,6 +76,7 @@ flowchart LR
 | `hardening` | `engine/`, `memo/`, `graph/`, `gates/g14.blood`, `evidence/G14.md` | everything | `disk/`, `core/` |
 | `docs` | `README.md`, `ARCHITECTURE.md`, `docs/guide.md`, `gates/g15.blood`, `evidence/G15.md` | everything | lane packages |
 | `disk-hardening` | `disk/`, `gates/g16.blood`, `evidence/G16.md` | §9 | `engine/` |
+| `timing` | `bench/`, `slo.toml`, `gates/g17.blood`, `evidence/G17.md`, `docs/decisions/` | §12 | other lanes |
 
 Cross-lane contract changes go through `docs/decisions/ADR-NNN-*.md` **first**, then one commit touching the
 contract (the skeleton files above), then the lane that consumes it. A row that finds a missing upstream
@@ -343,6 +345,19 @@ replace leaves no `tmp/` file behind); store operations are idempotent; `gc` det
 handles; manifest epoch transitions. Fix defects found in `disk/` in this lane.
 
 Gate G16: `blood test -k 'gate G16'` ≥ 15 tests, all green, plus `blood check`.
+
+### R17 — timing gate stability · lane `timing` · gate G17
+
+B1 (300 ns), B5 (2.5×) and B7 (300 µs) flake when the host is loaded (observed: B7 and B5 fail on one run,
+pass on the next of the same commit; B1 measured 302–312 ns under load).
+
+- Make the bench measurements robust: median of N ≥ 5 runs for B1/B5/B7 with a warm-up, and report
+  median + min + max in the outcome so the gate reads a stable statistic.
+- Record the observed spread in `evidence/G17.md`. If the stable median still sits within 20 % of the
+  threshold, raise the threshold via `docs/decisions/ADR-005+` with the measured spread as the reason.
+- The gate G17 re-runs B1, B5 and B7 three times and asserts all three stable medians meet `slo.toml`.
+
+Gate G17: `blood test -k 'gate G17' --release` green, and three consecutive `gate G10`/`gate G13` runs pass.
 
 ---
 
