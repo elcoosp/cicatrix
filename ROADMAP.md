@@ -14,11 +14,11 @@ rows:
   - id: R0  status: done  gate: G0  deps: []                      est_agent_days: 0.5  lane: skeleton
   - id: R1  status: done gate: G1  deps: [R0]                    est_agent_days: 2    lane: core
   - id: R2  status: done gate: G2  deps: [R1]                    est_agent_days: 1.5  lane: core
-  - id: R3  status: gated gate: G3  deps: [R1, R2]                est_agent_days: 4    lane: engine
-  - id: R4  status: gated gate: G4  deps: [R3]                    est_agent_days: 2    lane: engine
-  - id: R5  status: gated gate: G5  deps: [R3]                    est_agent_days: 3    lane: engine
+  - id: R3  status: done gate: G3  deps: [R1, R2]                est_agent_days: 4    lane: engine
+  - id: R4  status: done gate: G4  deps: [R3]                    est_agent_days: 2    lane: engine
+  - id: R5  status: done gate: G5  deps: [R3]                    est_agent_days: 3    lane: engine
   - id: R6  status: done gate: G6  deps: [R1]                    est_agent_days: 3    lane: disk
-  - id: R7  status: gated gate: G7  deps: [R3, R6]                est_agent_days: 2    lane: engine
+  - id: R7  status: done gate: G7  deps: [R3, R6]                est_agent_days: 2    lane: engine
   - id: R8  status: done gate: G8  deps: [R1]                    est_agent_days: 1.5  lane: obs
   - id: R9  status: todo  gate: G9  deps: [R6, R8]                est_agent_days: 2    lane: cli
   - id: R10 status: todo  gate: G10 deps: [R3, R6]                est_agent_days: 2    lane: bench
