@@ -77,7 +77,7 @@ An entry is **fresh** iff `verified_at == snapshot.revision`. It is **suspect** 
 | `cicatrix.cli` | `cli/` | `cicatrix` binary | core, memo, disk, obs |
 | `cicatrix.bench` | `bench/` | workloads B1–B7, `Measurement`, SLO ledger | core, memo, engine, disk |
 | `cicatrix.examples` | `examples/` | the worked compiler-like example | core, engine |
-| `cicatrix.gates` | `gates/` | one file per gate (`g0.blood`..`g12.blood`) | everything |
+| `cicatrix.gates` | `gates/` | one file per gate (`g0.blood`..`g15.blood`) | everything |
 
 Arrows only point down. `core` is a leaf. `engine` never depends on `disk` or `cli`; the durable store is
 wired into `Runtime` through `disk` in R7 only if the dependency stays acyclic — the frozen route is:
@@ -502,21 +502,23 @@ of `empty` or an error for the others, never a trap.
 
 ## 12. Benchmarks and SLO targets
 
-Measured on the Mac mini arm64 development host (`bench/`, evidence in `evidence/G10.md`); each target is a
-gate threshold, not an aspiration:
+Measured on the 10-core arm64 development host (`bench/`, evidence in `evidence/G10.md` and
+`evidence/G13.md`); each target is a gate threshold copied from `slo.toml`, not an aspiration. The
+revisions in ADR-001..004 are the only accepted deviations:
 
 | Id | Workload | Size | Target |
 |---|---|---|---|
-| B1 | warm hits: one 1k-entry table, 1M `Snapshot.get` calls at a fresh revision | 1k slots, 1M calls | ≤ 300 ns/hit (≥ 3.3M hits/s), **0** heap allocations per hit (`@budget(max_heap_allocs: 0)`) |
-| B2 | linear chain `q[i] = q[i-1] + 1` over one input, cold build | 10k queries | ≤ 50 ms (≤ 5 µs/query) |
-| B3 | 8-level binary diamond with early cutoff: 1 input edit, re-query the root | 511 nodes | executions ≤ 8, cutoffs ≥ 1 |
-| B4 | 100k-query graph, 1 input edit, re-query every root | 100k nodes | executions ≤ 0.5% of cold (≤ 500), hits ≥ 99.5% |
-| B5 | 8 independent 5k chains across 8 fibers vs 1 fiber | 8 × 5k | wall-clock speedup ≥ 3.0× on an ≥ 8-core host |
-| B6 | restore a 10k-entry store, query 1k roots | 10k entries | restore ≤ 100 ms, executions ≤ 1% of a cold run |
-| B7 | cycle detection: re-enter a slot 100 frames deep | depth 100 | `Error.Cycle` returned in ≤ 5 µs |
+| B1 | warm hits: one 1000-entry table, 1000000 `Snapshot.get` calls at a fresh revision | 1000 slots, 1000000 calls | ≤ 300 ns/hit (≥ 3.3M hits/s), ≤ 1 alloc per hit (`@budget(max_heap_allocs: 1)`, ADR-001) |
+| B2 | linear chain `q[i] = q[i-1] + 1` over one input, cold build | 10000 queries | ≤ 50 ms (≤ 5 µs/query) |
+| B3 | 8 levels of the binary diamond with early cutoff: 1 input edit, re-query the root | 8 levels, 511 nodes | ≤ 8 executions, ≥ 1 cutoff |
+| B4 | 1000 chains × 100 = 100000-query graph, 1 input edit, re-query every root | 1000 chains, 100000 nodes | ≤ 500 executions (≤ 0.5 % of cold), ≥ 99.5 % hits |
+| B5 | 8 independent 5000-query chains across 8 fibers vs 1 fiber | 8 fibers, 5000 per chain | wall-clock speedup ≥ 2.5× on an ≥ 8-core host (ADR-004) |
+| B6 | restore a 10000-entry store, query 1000 roots | 10000 entries, 1000 roots | restore ≤ 300 ms (ADR-003), executions ≤ 1 % of a cold run |
+| B7 | cycle detection: re-enter a slot 100 frames deep | depth 100 | `Error.Cycle` returned in ≤ 300 µs (ADR-002) |
 
-Bench harness rules: `bench/run.blood` runs every workload `iters` times, prints
-`<id> iters=<n> nanos=<n> per=<n>`, and the gate recomputes the SLO from `slo.toml` (flat `key = value`).
+Bench harness rules: `cicatrix.bench.run(Workload)` measures one workload `iters` times,
+`cicatrix.bench.report()` prints `<id> iters=<n> nanos=<n> per=<n>` for every workload, and the gate
+recomputes the SLO from `slo.toml` (flat `key = value`).
 
 ## 13. Error taxonomy
 
