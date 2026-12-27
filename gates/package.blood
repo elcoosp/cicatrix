@@ -8,6 +8,7 @@ Package {
         Dep { name: "cicatrix.engine", caps: [.Fs] },
         Dep { name: "cicatrix.disk", caps: [.Fs] },
         Dep { name: "cicatrix.obs" },
+        Dep { name: "cicatrix.cli", caps: [.Fs, .Env, .Stdio] },
         Dep { name: "cicatrix.bench", caps: [.Fs] },
         Dep { name: "cicatrix.examples", caps: [.Fs] }
     ]

@@ -20,7 +20,7 @@ rows:
   - id: R6  status: done gate: G6  deps: [R1]                    est_agent_days: 3    lane: disk
   - id: R7  status: done gate: G7  deps: [R3, R6]                est_agent_days: 2    lane: engine
   - id: R8  status: done gate: G8  deps: [R1]                    est_agent_days: 1.5  lane: obs
-  - id: R9  status: todo  gate: G9  deps: [R6, R8]                est_agent_days: 2    lane: cli
+  - id: R9  status: gated gate: G9  deps: [R6, R8]                est_agent_days: 2    lane: cli
   - id: R10 status: todo  gate: G10 deps: [R3, R6]                est_agent_days: 2    lane: bench
   - id: R11 status: todo  gate: G11 deps: [R3]                    est_agent_days: 1.5  lane: examples
   - id: R12 status: todo  gate: G12 deps: [R3, R6]                est_agent_days: 2    lane: tests
