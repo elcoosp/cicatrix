@@ -61,6 +61,7 @@ priv struct Shard {
     in_flight: Set<u64>
     waiters: Vec<Waiter>
     cutoffs: Map<cicatrix.core.Slot, cicatrix.core.Stamp>
+    evicted: Map<cicatrix.core.Slot, cicatrix.core.Stamp>
     st: ShardStats
 }
 
@@ -145,6 +146,13 @@ priv enum EntryLookup {
     Hit { value: Vec<u8>, changed_at: cicatrix.core.Stamp, key_fp: cicatrix.core.Fingerprint }
     Recompute { slot: cicatrix.core.Slot }
     Suspect { deps: Vec<cicatrix.core.Dep>, since: cicatrix.core.Stamp, slot: cicatrix.core.Slot }
+}
+
+/// The result of validating a slot without knowing its raw key bytes (restored entries).
+@derive(Copy)
+priv enum SlotState {
+    At { changed_at: cicatrix.core.Stamp }
+    Exec
 }
 
 /// A compute function wrapped so it crosses a call boundary as a plain value.
@@ -550,6 +558,10 @@ priv fn lookup_version_sh(sh: Shard, slot: cicatrix.core.Slot, at: cicatrix.core
         },
         .None => {},
     }
+    match sh.evicted.lookup(slot.clone()) {
+        .Some(t) => if at >= t { return Option.None },
+        .None => {},
+    }
     match sh.history.lookup(slot) {
         .Some(hist) => {
             let best: Option<cicatrix.memo.Entry> = Option.None
@@ -624,6 +636,7 @@ priv fn push_history(mut h: Map<cicatrix.core.Slot, Vec<cicatrix.memo.Entry>>, s
 }
 
 priv fn put_version_sh(mut sh: Shard, slot: cicatrix.core.Slot, move e: cicatrix.memo.Entry) {
+    let _ = sh.evicted.remove(slot.clone())
     match cicatrix.memo.Table.take(mut sh.table, slot) {
         .Some(old) => {
             if old.changed_at > e.changed_at {
@@ -912,7 +925,7 @@ priv fn dep_fetch(
     dep: cicatrix.core.Dep,
     defs: Vec<QueryDef>,
     epoch: u64,
-) -> Fetched fails { cicatrix.core.Error } {
+) -> (Fetched, bool) fails { cicatrix.core.Error } {
     let bytes_opt: Option<Vec<u8>> = std.sync.Shared.with<World, Option<Vec<u8>>>(world, |w: World| -> Option<Vec<u8>> {
         std.sync.Shared.with_mutex<Shard, Option<Vec<u8>>>(w.shards[slot_shard(cicatrix.core.Slot { query: dep.query.clone(), key: dep.key })], |mut sh: Shard| -> Option<Vec<u8>> {
             sh.keys.lookup(dep.key)
@@ -923,7 +936,7 @@ priv fn dep_fetch(
             let key: cicatrix.core.Key = cicatrix.core.Key.new(b)
             let qd_opt: Option<QueryDef> = find_def(defs, dep.query.clone())
             match qd_opt {
-                .Some(qd) => fetch_cell(world, ctx, now, qd.id, qd.spec, qd.compute, key, false, defs, epoch, Option.None, false)?,
+                .Some(qd) => (fetch_cell(world, ctx, now, qd.id, qd.spec, qd.compute, key, false, defs, epoch, Option.None, false)?, false),
                 .None => {
                     let spec_opt: Option<cicatrix.core.Spec> = std.sync.Shared.with<World, Option<cicatrix.core.Spec>>(world, |w: World| -> Option<cicatrix.core.Spec> {
                         std.sync.Shared.with_mutex<Meta, Option<cicatrix.core.Spec>>(w.meta, |mut m: Meta| -> Option<cicatrix.core.Spec> {
@@ -931,7 +944,7 @@ priv fn dep_fetch(
                         })
                     })
                     match spec_opt {
-                        .Some(spec) => fetch_cell(world, ctx, now, dep.query.clone(), spec, Option.None, key, false, defs, epoch, Option.None, false)?,
+                        .Some(spec) => (fetch_cell(world, ctx, now, dep.query.clone(), spec, Option.None, key, false, defs, epoch, Option.None, false)?, false),
                         .None => fail .UnknownQuery { query: dep.query.clone() },
                     }
                 },
@@ -939,45 +952,45 @@ priv fn dep_fetch(
         },
         .None => {
             let slot: cicatrix.core.Slot = cicatrix.core.Slot { query: dep.query.clone(), key: dep.key }
-            let cap: u64 = std.sync.Shared.with<World, u64>(world, |w: World| -> u64 { w.event_capacity })
-            let _ = cap
-            let res: Result<Fetched, cicatrix.core.Error> = std.sync.Shared.with<World, Result<Fetched, cicatrix.core.Error>>(world, |w: World| -> Result<Fetched, cicatrix.core.Error> {
-                if cancel_now(world, now) {
-                    return Result.Err(cicatrix.core.Error.Cancelled)
-                }
-                let is_input: bool = std.sync.Shared.with_mutex<Meta, bool>(w.meta, |mut m: Meta| -> bool {
+            if cancel_now(world, now) {
+                fail .Cancelled
+            }
+            let is_input: bool = std.sync.Shared.with<World, bool>(world, |w: World| -> bool {
+                std.sync.Shared.with_mutex<Meta, bool>(w.meta, |mut m: Meta| -> bool {
                     match m.specs.lookup(dep.query.clone()) {
                         .Some(sp) => sp.kind == .Input,
                         .None => false,
                     }
                 })
-                let found: EntryLookup = std.sync.Shared.with_mutex<Shard, EntryLookup>(w.shards[slot_shard(slot)], |mut sh: Shard| -> EntryLookup {
+            })
+            let found: EntryLookup = std.sync.Shared.with<World, EntryLookup>(world, |w: World| -> EntryLookup {
+                std.sync.Shared.with_mutex<Shard, EntryLookup>(w.shards[slot_shard(slot.clone())], |mut sh: Shard| -> EntryLookup {
                     lookup_entry_sh(sh, slot.clone(), now, is_input, epoch)
                 })
-                match found {
-                    .Hit { value, changed_at, key_fp } => Result.Ok(Fetched { value: value, changed_at: changed_at, key_fp: key_fp }),
-                    .Absent => {
-                        if is_input {
-                            Result.Err(cicatrix.core.Error.MissingInput { query: dep.query.clone(), key: dep.key })
-                        } else {
-                            Result.Err(cicatrix.core.Error.BadValue { query: dep.query.clone(), why: "missing key bytes" })
-                        }
-                    },
-                    .Recompute { slot: s2 } => {
-                        let _ = s2
-                        Result.Err(cicatrix.core.Error.BadValue { query: dep.query.clone(), why: "missing key bytes" })
-                    },
-                    .Suspect { deps: d2, since: s2, slot: s3 } => {
-                        let _ = d2
-                        let _ = s2
-                        let _ = s3
-                        Result.Err(cicatrix.core.Error.BadValue { query: dep.query.clone(), why: "missing key bytes" })
-                    },
-                }
             })
-            match res {
-                .Ok(f) => f,
-                .Err(e) => fail e,
+            match found {
+                .Hit { value, changed_at, key_fp } => (Fetched { value: value, changed_at: changed_at, key_fp: key_fp }, false),
+                .Absent => {
+                    if is_input {
+                        fail .MissingInput { query: dep.query.clone(), key: dep.key }
+                    }
+                    (Fetched { value: Vec.new<u8>(), changed_at: now, key_fp: dep.key }, true)
+                },
+                .Recompute { .. } => (Fetched { value: Vec.new<u8>(), changed_at: now, key_fp: dep.key }, true),
+                .Suspect { slot: s3, .. } => {
+                    let st: Result<SlotState, cicatrix.core.Error> = validate_slot_deep(world, now, s3.clone(), epoch, 0u64)
+                    match st {
+                        .Ok(SlotState.At { changed_at }) => (Fetched { value: Vec.new<u8>(), changed_at: changed_at, key_fp: dep.key }, false),
+                        .Ok(SlotState.Exec) => (Fetched { value: Vec.new<u8>(), changed_at: now, key_fp: dep.key }, true),
+                        .Err(e) => match e {
+                            .Cancelled => fail .Cancelled,
+                            .MissingInput { query: q, key: k } => fail .MissingInput { query: q.clone(), key: k },
+                            .Cycle { path } => fail .Cycle { path: path.clone() },
+                            .BadValue { query: q, why } => fail .BadValue { query: q.clone(), why: why.clone() },
+                            _ => fail .BadValue { query: dep.query.clone(), why: "restored dependency validation failed" },
+                        },
+                    }
+                },
             }
         },
     }
@@ -1090,7 +1103,8 @@ priv fn fetch_cell(
                     let slot0: cicatrix.core.Slot = slot.clone()
                     let moved: bool = for d in deps_owned {
                         if d.changed_at > since0 { break true }
-                        let _ = dep_fetch(world, ctx, now, d.clone(), defs.clone(), epoch)?
+                        let dep_state = dep_fetch(world, ctx, now, d.clone(), defs.clone(), epoch)?
+                        if dep_state.1 { break true }
                         if do_cancel(world, now, id.clone(), key) {
                             fail .Cancelled
                         }
@@ -1154,6 +1168,75 @@ priv fn fetch_cell(
                 }
             },
         }
+    }
+}
+
+/// Validates a restored slot by walking its stored dependency slots, since the raw key bytes are
+/// not persisted in the CIC1 record. Returns `.Exec` when some value must be recomputed.
+priv fn validate_slot_deep(
+    world: std.sync.Shared<World>,
+    now: cicatrix.core.Stamp,
+    slot: cicatrix.core.Slot,
+    epoch: u64,
+    depth: u64,
+) -> Result<SlotState, cicatrix.core.Error> {
+    if cancel_now(world, now) {
+        return Result.Err(cicatrix.core.Error.Cancelled)
+    }
+    if depth > 512u64 {
+        return Result.Ok(SlotState.Exec)
+    }
+    let is_input: bool = std.sync.Shared.with<World, bool>(world, |w: World| -> bool {
+        std.sync.Shared.with_mutex<Meta, bool>(w.meta, |mut m: Meta| -> bool {
+            match m.specs.lookup(slot.query.clone()) {
+                .Some(sp) => sp.kind == .Input,
+                .None => false,
+            }
+        })
+    })
+    let found: EntryLookup = std.sync.Shared.with<World, EntryLookup>(world, |w: World| -> EntryLookup {
+        std.sync.Shared.with_mutex<Shard, EntryLookup>(w.shards[slot_shard(slot.clone())], |mut sh: Shard| -> EntryLookup {
+            lookup_entry_sh(sh, slot.clone(), now, is_input, epoch)
+        })
+    })
+    match found {
+        .Hit { value, changed_at, key_fp } => {
+            let _ = value
+            let _ = key_fp
+            Result.Ok(SlotState.At { changed_at: changed_at })
+        },
+        .Absent => {
+            if is_input {
+                Result.Err(cicatrix.core.Error.MissingInput { query: slot.query.clone(), key: slot.key })
+            } else {
+                Result.Ok(SlotState.Exec)
+            }
+        },
+        .Recompute { .. } => Result.Ok(SlotState.Exec),
+        .Suspect { deps, since, slot: sslot } => {
+            let moved: bool = for d in deps.clone() {
+                if d.changed_at > since { break true }
+                let dslot: cicatrix.core.Slot = cicatrix.core.Slot { query: d.query.clone(), key: d.key }
+                let child: SlotState = validate_slot_deep(world, now, dslot, epoch, depth + 1u64)?
+                match child {
+                    .Exec => break true,
+                    .At { changed_at } => {
+                        if changed_at > since { break true }
+                    },
+                }
+            } else { false }
+            if moved {
+                return Result.Ok(SlotState.Exec)
+            }
+            let vres: Result<Fetched, cicatrix.core.Error> = validate_entry(world, now, sslot.clone(), sslot.query.clone())
+            match vres {
+                .Ok(f) => {
+                    emit_validate(world, sslot.query.clone(), sslot.key, now)
+                    Result.Ok(SlotState.At { changed_at: f.changed_at })
+                },
+                .Err(e) => Result.Err(e),
+            }
+        },
     }
 }
 
@@ -1297,8 +1380,14 @@ priv fn fs_list_dir(path: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } fai
     }
 }
 
-priv fn fast_load(dir: str) -> Vec<cicatrix.memo.Entry> needs { std.sys.Fs } fails { cicatrix.core.Error } {
-    let out: Vec<cicatrix.memo.Entry> = Vec.new<cicatrix.memo.Entry>()
+priv struct FastLoad {
+    entries: Vec<cicatrix.memo.Entry>
+    corrupt: u64
+    skipped: u64
+}
+
+priv fn fast_load(dir: str) -> FastLoad needs { std.sys.Fs } fails { cicatrix.core.Error } {
+    let paths: Vec<str> = Vec.new<str>()
     let base: str = std.path.join(dir, "entries")
     let shards: Vec<std.sys.DirEntry> = fs_list_dir(base)?
     for sh in shards {
@@ -1308,21 +1397,57 @@ priv fn fast_load(dir: str) -> Vec<cicatrix.memo.Entry> needs { std.sys.Fs } fai
             for f in files {
                 if f.kind != std.sys.FileKind.Dir {
                     if f.name.ends_with(".entry") {
-                        let p: str = std.path.join(sub, f.name)
-                        let r: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(p)
-                        match r {
-                            .Ok(bytes) => match cicatrix.disk.decode_record(bytes.view_of()) {
-                                .Some(e) => out.push(e),
-                                .None => {},
-                            },
-                            .Err(_) => {},
-                        }
+                        paths.push(std.path.join(sub, f.name))
                     }
                 }
             }
         }
     }
-    out
+    paths.sort()
+    let corrupt: u64 = 0u64
+    let skipped: u64 = 0u64
+    let by_slot: Map<cicatrix.core.Slot, cicatrix.memo.Entry> = Map.new<cicatrix.core.Slot, cicatrix.memo.Entry>()
+    for p in paths {
+        let r: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(p)
+        match r {
+            .Ok(bytes) => match cicatrix.disk.classify_record(bytes.view_of()) {
+                .Valid => match cicatrix.disk.decode_record(bytes.view_of()) {
+                    .Some(e) => {
+                        let slot: cicatrix.core.Slot = cicatrix.memo.Entry.slot(e)
+                        match by_slot.lookup(slot.clone()) {
+                            .Some(prev) => {
+                                if e.changed_at > prev.changed_at {
+                                    by_slot.insert(slot, e)
+                                } else if e.changed_at == prev.changed_at {
+                                    if e.value_fp > prev.value_fp {
+                                        by_slot.insert(slot, e)
+                                    }
+                                }
+                            },
+                            .None => by_slot.insert(slot, e),
+                        }
+                    },
+                    .None => corrupt = corrupt + 1u64,
+                },
+                .Skipped => skipped = skipped + 1u64,
+                .Corrupt => corrupt = corrupt + 1u64,
+            },
+            .Err(_) => corrupt = corrupt + 1u64,
+        }
+    }
+    let entries: Vec<cicatrix.memo.Entry> = Vec.new<cicatrix.memo.Entry>()
+    for k in by_slot.keys_view() {
+        match by_slot.lookup(k.clone()) {
+            .Some(e) => entries.push(e),
+            .None => {}
+        }
+    }
+    entries.sort_by { a, b =>
+        std.text.cmp(a.query.name, b.query.name)
+            .then(if a.query.version < b.query.version { .Less } else if a.query.version > b.query.version { .Greater } else { .Equal })
+            .then(a.key.cmp(b.key))
+    }
+    FastLoad { entries: entries, corrupt: corrupt, skipped: skipped }
 }
 
 pub fn cicatrix.engine.Runtime.new(options: Options) -> Runtime needs { std.sys.Fs } fails { cicatrix.core.Error } {
@@ -1339,8 +1464,11 @@ pub fn cicatrix.engine.Runtime.new(options: Options) -> Runtime needs { std.sys.
             epoch = cicatrix.disk.Store.epoch(store) + 1u64
         }
         cicatrix.disk.Store.set_epoch(mut store, epoch)
-        let loaded: Vec<cicatrix.memo.Entry> = fast_load(options.dir)?
+        let fl: FastLoad = fast_load(options.dir)?
+        let loaded: Vec<cicatrix.memo.Entry> = fl.entries.clone()
         loaded_entries_count = loaded.len()
+        loaded_corrupt = fl.corrupt
+        loaded_skipped = fl.skipped
         for e in loaded {
             let ent: cicatrix.memo.Entry = e.clone()
             ent.verified_at = cicatrix.core.STAMP_BASE
@@ -1361,6 +1489,7 @@ pub fn cicatrix.engine.Runtime.new(options: Options) -> Runtime needs { std.sys.
             in_flight: Set.new<u64>(),
             waiters: Vec.new<Waiter>(),
             cutoffs: Map.new<cicatrix.core.Slot, cicatrix.core.Stamp>(),
+            evicted: Map.new<cicatrix.core.Slot, cicatrix.core.Stamp>(),
             st: shard_stats_zero(),
         }
         shard_list.push(std.sync.Shared.new_mutex<Shard>(move sh))
@@ -1690,7 +1819,19 @@ pub fn cicatrix.engine.Runtime.dot(rt: Runtime) -> str {
 priv fn drop_slot(world: std.sync.Shared<World>, slot: cicatrix.core.Slot) -> bool {
     std.sync.Shared.with<World, bool>(world, |w: World| -> bool {
         std.sync.Shared.with_mutex<Shard, bool>(w.shards[slot_shard(slot.clone())], |mut sh: Shard| -> bool {
-            cicatrix.memo.Table.drop(mut sh.table, slot.clone())
+            match cicatrix.memo.Table.take(mut sh.table, slot.clone()) {
+                .Some(e) => {
+                    let cur: cicatrix.core.Stamp = e.changed_at
+                    let prev: cicatrix.core.Stamp = sh.evicted.lookup(slot.clone()) ?? cicatrix.core.STAMP_BASE
+                    if cur > prev {
+                        sh.evicted.insert(slot.clone(), cur)
+                    }
+                    push_history(mut sh.history, slot.clone(), move e)
+                    let _ = sh.cutoffs.remove(slot.clone())
+                    true
+                },
+                .None => false,
+            }
         })
     })
 }
