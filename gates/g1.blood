@@ -1,0 +1,284 @@
+namespace cicatrix.gates
+
+priv fn g1_q(name: str) -> cicatrix.core.QueryId {
+    cicatrix.core.QueryId { name: name.clone(), version: 1u32 }
+}
+
+priv fn g1_slot(name: str) -> cicatrix.core.Slot {
+    cicatrix.core.Slot { query: g1_q(name), key: cicatrix.core.fingerprint_str(name) }
+}
+
+priv fn g1_entry_at(name: str, value: Vec<u8>, at: cicatrix.core.Stamp) -> cicatrix.memo.Entry {
+    cicatrix.memo.Entry.new(g1_q(name), cicatrix.core.fingerprint_str(name), value.clone(), at)
+}
+
+priv fn g1_stamp(seq: u64) -> cicatrix.core.Stamp {
+    cicatrix.core.Stamp { epoch: 0u64, seq: seq }
+}
+
+priv fn g1_seed(count: u64) -> cicatrix.memo.Table {
+    let t: cicatrix.memo.Table = cicatrix.memo.Table.new()
+    for i in 0..count {
+        let key: cicatrix.core.Fingerprint = cicatrix.core.fingerprint_str(std.text.show(i))
+        let value: Vec<u8> = cicatrix.core.encode_u64(i)
+        let q: cicatrix.core.QueryId = cicatrix.core.QueryId { name: "seed", version: 1u32 }
+        let e: cicatrix.memo.Entry = cicatrix.memo.Entry.new(q, key, value, g1_stamp(i))
+        cicatrix.memo.Table.put(mut t, e)
+    }
+    t
+}
+
+test "gate G1: fingerprint is deterministic and distinct across inputs" {
+    let a: cicatrix.core.Fingerprint = cicatrix.core.fingerprint_str("alpha")
+    let b: cicatrix.core.Fingerprint = cicatrix.core.fingerprint_str("alpha")
+    let c: cicatrix.core.Fingerprint = cicatrix.core.fingerprint_str("beta")
+    assert a == b
+    assert a != c
+    assert a.bytes.len() == 32u64
+}
+
+test "gate G1: fingerprint agrees with BLAKE3 over explicit bytes" {
+    let raw: Vec<u8> = std.bytes.of_str("alpha")
+    assert cicatrix.core.fingerprint(raw.view_of()) == cicatrix.core.fingerprint_str("alpha")
+}
+
+test "gate G1: Stamp ordering is lexicographic on epoch then seq" {
+    let a: cicatrix.core.Stamp = cicatrix.core.Stamp { epoch: 1u64, seq: 9u64 }
+    let b: cicatrix.core.Stamp = cicatrix.core.Stamp { epoch: 2u64, seq: 0u64 }
+    let c: cicatrix.core.Stamp = cicatrix.core.Stamp { epoch: 2u64, seq: 1u64 }
+    let d: cicatrix.core.Stamp = cicatrix.core.Stamp { epoch: 1u64, seq: 10u64 }
+    assert a < b
+    assert b < c
+    assert a < d
+    assert d < b
+    assert cicatrix.core.STAMP_BASE == cicatrix.core.Stamp { epoch: 0u64, seq: 0u64 }
+    assert cicatrix.core.STAMP_BASE < a
+}
+
+test "gate G1: Key.from_str fingerprint is BLAKE3 of the UTF-8 bytes" {
+    let k: cicatrix.core.Key = cicatrix.core.Key.from_str("hello")
+    assert k.bytes.len() == 5u64
+    assert k.bytes[0u8] == 104u8
+    assert cicatrix.core.Key.fingerprint(k) == cicatrix.core.fingerprint_str("hello")
+}
+
+test "gate G1: Key.from_u64 encodes little-endian in its own namespace" {
+    let k: cicatrix.core.Key = cicatrix.core.Key.from_u64(258u64)
+    assert k.bytes.len() == 8u64
+    assert k.bytes[0u8] == 2u8
+    assert k.bytes[1u8] == 1u8
+    assert cicatrix.core.Key.fingerprint(k) == cicatrix.core.fingerprint(cicatrix.core.encode_u64(258u64).view_of())
+    assert cicatrix.core.Key.fingerprint(k) != cicatrix.core.Key.fingerprint(cicatrix.core.Key.from_str("258"))
+}
+
+test "gate G1: Key.from_bytes copies the given slice" {
+    let src: Vec<u8> = std.bytes.of_str("abc")
+    let k: cicatrix.core.Key = cicatrix.core.Key.from_bytes(src.view_of())
+    assert k.bytes.len() == 3u64
+    assert k.bytes[2u8] == 99u8
+    assert cicatrix.core.Key.fingerprint(k) == cicatrix.core.fingerprint(src.view_of())
+}
+
+test "gate G1: encode_u64 is little-endian and decode_u64 round-trips boundaries" {
+    let enc: Vec<u8> = cicatrix.core.encode_u64(0x0102_0304_0506_0708u64)
+    assert enc.len() == 8u64
+    assert enc[0u8] == 8u8
+    assert enc[7u8] == 1u8
+    assert cicatrix.core.decode_u64(enc.view_of()) == Option.Some(0x0102_0304_0506_0708u64)
+    let zero: Vec<u8> = cicatrix.core.encode_u64(0u64)
+    assert cicatrix.core.decode_u64(zero.view_of()) == Option.Some(0u64)
+    let top: Vec<u8> = cicatrix.core.encode_u64(std.u64.MAX)
+    assert cicatrix.core.decode_u64(top.view_of()) == Option.Some(std.u64.MAX)
+}
+
+test "gate G1: decode_u64 rejects 0, 7 and 9 byte inputs" {
+    let empty: Vec<u8> = Vec.new<u8>()
+    let seven: Vec<u8> = Vec.filled<u8>(7u64, 0u8)
+    let nine: Vec<u8> = Vec.filled<u8>(9u64, 0u8)
+    assert cicatrix.core.decode_u64(empty.view_of()) == Option.None
+    assert cicatrix.core.decode_u64(seven.view_of()) == Option.None
+    assert cicatrix.core.decode_u64(nine.view_of()) == Option.None
+}
+
+test "gate G1: Value codecs round-trip and reject invalid UTF-8" {
+    let u: cicatrix.core.Value = cicatrix.core.Value.from_u64(42u64)
+    assert cicatrix.core.Value.as_u64(u) == Option.Some(42u64)
+    let s: cicatrix.core.Value = cicatrix.core.Value.from_str("ok")
+    assert cicatrix.core.Value.as_str(s) == Option.Some("ok")
+    assert cicatrix.core.Value.as_u64(s) == Option.None
+    let bad: Vec<u8> = Vec.new<u8>()
+    bad.push(255u8)
+    let b: cicatrix.core.Value = cicatrix.core.Value.new(bad)
+    assert cicatrix.core.Value.as_str(b) == Option.None
+}
+
+test "gate G1: Durability orders Low before Medium before High" {
+    assert cicatrix.core.Durability.Low < cicatrix.core.Durability.Medium
+    assert cicatrix.core.Durability.Medium < cicatrix.core.Durability.High
+}
+
+test "gate G1: Entry.new fills provenance from the value and stamp" {
+    let at: cicatrix.core.Stamp = cicatrix.core.Stamp { epoch: 3u64, seq: 7u64 }
+    let key: cicatrix.core.Fingerprint = cicatrix.core.fingerprint_str("key")
+    let value: Vec<u8> = std.bytes.of_str("payload")
+    let e: cicatrix.memo.Entry = cicatrix.memo.Entry.new(g1_q("q"), key, value, at)
+    assert e.value_fp == cicatrix.core.fingerprint_str("payload")
+    assert e.changed_at == at
+    assert e.verified_at == at
+    assert e.dirty == true
+    assert e.executions == 1u32
+    assert e.deps.len() == 0u64
+    assert e.key == key
+    assert e.query.name == "q"
+    assert e.query.version == 1u32
+}
+
+test "gate G1: Entry.slot derives from the entry query and key" {
+    let at: cicatrix.core.Stamp = g1_stamp(1u64)
+    let value: Vec<u8> = std.bytes.of_str("v")
+    let e: cicatrix.memo.Entry = g1_entry_at("slot_q", value, at)
+    let s: cicatrix.core.Slot = cicatrix.memo.Entry.slot(e)
+    assert s.query == e.query
+    assert s.key == e.key
+}
+
+test "gate G1: Table put, peek, take, drop and len count correctly" {
+    let t: cicatrix.memo.Table = cicatrix.memo.Table.new()
+    let slot: cicatrix.core.Slot = g1_slot("a")
+    let value: Vec<u8> = std.bytes.of_str("one")
+    let e: cicatrix.memo.Entry = g1_entry_at("a", value, g1_stamp(1u64))
+    assert cicatrix.memo.Table.len(t) == 0u64
+    assert cicatrix.memo.Table.contains(t, slot) == false
+    cicatrix.memo.Table.put(mut t, e)
+    assert cicatrix.memo.Table.len(t) == 1u64
+    assert cicatrix.memo.Table.contains(t, slot)
+    assert cicatrix.memo.Table.peek(t, slot).is_some()
+    let taken: Option<cicatrix.memo.Entry> = cicatrix.memo.Table.take(mut t, slot)
+    assert taken.is_some()
+    assert cicatrix.memo.Table.len(t) == 0u64
+    assert cicatrix.memo.Table.contains(t, slot) == false
+    assert cicatrix.memo.Table.drop(mut t, slot) == false
+}
+
+test "gate G1: Table.drop removes an existing entry and reports true" {
+    let t: cicatrix.memo.Table = g1_seed(3u64)
+    let slot: cicatrix.core.Slot = cicatrix.core.Slot {
+        query: cicatrix.core.QueryId { name: "seed", version: 1u32 },
+        key: cicatrix.core.fingerprint_str("1"),
+    }
+    assert cicatrix.memo.Table.contains(t, slot)
+    assert cicatrix.memo.Table.drop(mut t, slot) == true
+    assert cicatrix.memo.Table.len(t) == 2u64
+    assert cicatrix.memo.Table.contains(t, slot) == false
+}
+
+test "gate G1: Table.peek returns an owned clone the caller can mutate" {
+    let t: cicatrix.memo.Table = g1_seed(1u64)
+    let slot: cicatrix.core.Slot = cicatrix.core.Slot {
+        query: cicatrix.core.QueryId { name: "seed", version: 1u32 },
+        key: cicatrix.core.fingerprint_str("0"),
+    }
+    match cicatrix.memo.Table.peek(t, slot) {
+        .Some(e) => {
+            e.executions = 99u32
+            e.dirty = false
+            e.value.push(7u8)
+        }
+        .None => assert false,
+    }
+    match cicatrix.memo.Table.peek(t, slot) {
+        .Some(e) => {
+            assert e.executions == 1u32
+            assert e.dirty == true
+            assert e.value.len() == 8u64
+        }
+        .None => assert false,
+    }
+}
+
+test "gate G1: Table.put replaces an existing slot without growing" {
+    let t: cicatrix.memo.Table = cicatrix.memo.Table.new()
+    let slot: cicatrix.core.Slot = g1_slot("r")
+    let first: Vec<u8> = std.bytes.of_str("first")
+    cicatrix.memo.Table.put(mut t, g1_entry_at("r", first, g1_stamp(1u64)))
+    let second: Vec<u8> = std.bytes.of_str("second")
+    cicatrix.memo.Table.put(mut t, g1_entry_at("r", second, g1_stamp(2u64)))
+    assert cicatrix.memo.Table.len(t) == 1u64
+    match cicatrix.memo.Table.peek(t, slot) {
+        .Some(e) => {
+            assert e.changed_at.seq == 2u64
+            assert e.value.len() == 6u64
+        }
+        .None => assert false,
+    }
+}
+
+test "gate G1: Table.clear empties and slots lists every stored slot" {
+    let t: cicatrix.memo.Table = g1_seed(5u64)
+    let listed: Vec<cicatrix.core.Slot> = cicatrix.memo.Table.slots(t)
+    assert listed.len() == 5u64
+    assert cicatrix.memo.Table.contains(t, listed[0u64])
+    cicatrix.memo.Table.clear(mut t)
+    assert cicatrix.memo.Table.len(t) == 0u64
+    assert cicatrix.memo.Table.slots(t).len() == 0u64
+}
+
+test "gate G1: oldest orders by durability, changed_at, then value length" {
+    let t: cicatrix.memo.Table = cicatrix.memo.Table.new()
+    let a: Vec<u8> = Vec.filled<u8>(4u64, 1u8)
+    let ea: cicatrix.memo.Entry = g1_entry_at("a", a, g1_stamp(5u64))
+    cicatrix.memo.Table.put(mut t, ea)
+    let b: Vec<u8> = Vec.filled<u8>(1u64, 2u8)
+    let eb: cicatrix.memo.Entry = g1_entry_at("b", b, g1_stamp(0u64))
+    eb.durability = .High
+    cicatrix.memo.Table.put(mut t, eb)
+    let c: Vec<u8> = Vec.filled<u8>(4u64, 3u8)
+    cicatrix.memo.Table.put(mut t, g1_entry_at("c", c, g1_stamp(1u64)))
+    let d: Vec<u8> = Vec.filled<u8>(2u64, 4u8)
+    cicatrix.memo.Table.put(mut t, g1_entry_at("d", d, g1_stamp(1u64)))
+    let e: Vec<u8> = Vec.filled<u8>(1u64, 5u8)
+    let ee: cicatrix.memo.Entry = g1_entry_at("e", e, g1_stamp(0u64))
+    ee.durability = .Medium
+    cicatrix.memo.Table.put(mut t, ee)
+    let order: Vec<cicatrix.core.Slot> = cicatrix.memo.Table.oldest(t, 5u64)
+    assert order.len() == 5u64
+    assert order[0u64].query.name == "d"
+    assert order[1u64].query.name == "c"
+    assert order[2u64].query.name == "a"
+    assert order[3u64].query.name == "e"
+    assert order[4u64].query.name == "b"
+}
+
+test "gate G1: oldest clamps n to the table size" {
+    let t: cicatrix.memo.Table = g1_seed(4u64)
+    assert cicatrix.memo.Table.oldest(t, 0u64).len() == 0u64
+    assert cicatrix.memo.Table.oldest(t, 2u64).len() == 2u64
+    assert cicatrix.memo.Table.oldest(t, 99u64).len() == 4u64
+}
+
+test "gate G1: evict(0) empties the table and returns the dropped count" {
+    let t: cicatrix.memo.Table = g1_seed(4u64)
+    let dropped: u64 = cicatrix.memo.Table.evict(mut t, 0u64)
+    assert dropped == 4u64
+    assert cicatrix.memo.Table.len(t) == 0u64
+}
+
+test "gate G1: evict with cap at or above len drops nothing" {
+    let t: cicatrix.memo.Table = g1_seed(4u64)
+    assert cicatrix.memo.Table.evict(mut t, 4u64) == 0u64
+    assert cicatrix.memo.Table.evict(mut t, 100u64) == 0u64
+    assert cicatrix.memo.Table.len(t) == 4u64
+}
+
+test "gate G1: evict on a 100-entry table with cap 40 returns 60" {
+    let t: cicatrix.memo.Table = g1_seed(100u64)
+    assert cicatrix.memo.Table.len(t) == 100u64
+    let dropped: u64 = cicatrix.memo.Table.evict(mut t, 40u64)
+    assert dropped == 60u64
+    assert cicatrix.memo.Table.len(t) == 40u64
+    for s in cicatrix.memo.Table.slots(t) {
+        if cicatrix.memo.Table.peek(t, s) is .Some(e) {
+            assert e.changed_at.seq >= 60u64
+        }
+    }
+}

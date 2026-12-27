@@ -1,0 +1,237 @@
+namespace cicatrix.gates
+
+priv fn g2_slot(name: str) -> cicatrix.core.Slot {
+    cicatrix.core.Slot {
+        query: cicatrix.core.QueryId { name: name.clone(), version: 1u32 },
+        key: cicatrix.core.fingerprint_str(name),
+    }
+}
+
+priv fn g2_dep(name: str, seq: u64) -> cicatrix.core.Dep {
+    cicatrix.core.Dep {
+        query: cicatrix.core.QueryId { name: name.clone(), version: 1u32 },
+        key: cicatrix.core.fingerprint_str(name),
+        changed_at: cicatrix.core.Stamp { epoch: 0u64, seq: seq },
+    }
+}
+
+priv fn g2_entry(deps: Vec<cicatrix.core.Dep>, verified: cicatrix.core.Stamp) -> cicatrix.memo.Entry {
+    let value: Vec<u8> = std.bytes.of_str("v")
+    let q: cicatrix.core.QueryId = cicatrix.core.QueryId { name: "q", version: 1u32 }
+    let e: cicatrix.memo.Entry = cicatrix.memo.Entry.new(q, cicatrix.core.fingerprint_str("q"), value, cicatrix.core.STAMP_BASE)
+    e.verified_at = verified
+    e.deps = deps.clone()
+    e
+}
+
+priv fn g2_expect_ok(r: Result<u64, cicatrix.core.Error>, want: u64) {
+    match r {
+        .Ok(d) => assert d == want,
+        .Err(_) => assert false,
+    }
+}
+
+priv fn g2_expect_top(a: cicatrix.graph.Active, want: cicatrix.core.Slot) {
+    match cicatrix.graph.Active.top(a) {
+        .Some(s) => assert s == want,
+        .None => assert false,
+    }
+}
+
+test "gate G2: enter returns the new depth and leave pops it" {
+    let a: cicatrix.graph.Active = cicatrix.graph.Active.new()
+    let s1: cicatrix.core.Slot = g2_slot("a")
+    let s2: cicatrix.core.Slot = g2_slot("b")
+    assert cicatrix.graph.Active.depth(a) == 0u64
+    g2_expect_ok(cicatrix.graph.Active.enter(mut a, s1), 1u64)
+    g2_expect_ok(cicatrix.graph.Active.enter(mut a, s2), 2u64)
+    assert cicatrix.graph.Active.depth(a) == 2u64
+    cicatrix.graph.Active.leave(mut a)
+    assert cicatrix.graph.Active.depth(a) == 1u64
+    cicatrix.graph.Active.leave(mut a)
+    assert cicatrix.graph.Active.depth(a) == 0u64
+}
+
+test "gate G2: three-slot cycle path is root-first then the repeated query" {
+    let a: cicatrix.graph.Active = cicatrix.graph.Active.new()
+    let sa: cicatrix.core.Slot = g2_slot("a")
+    let sb: cicatrix.core.Slot = g2_slot("b")
+    let sc: cicatrix.core.Slot = g2_slot("c")
+    g2_expect_ok(cicatrix.graph.Active.enter(mut a, sa), 1u64)
+    g2_expect_ok(cicatrix.graph.Active.enter(mut a, sb), 2u64)
+    g2_expect_ok(cicatrix.graph.Active.enter(mut a, sc), 3u64)
+    match cicatrix.graph.Active.enter(mut a, sa) {
+        .Ok(_) => assert false,
+        .Err(err) => match err {
+            cicatrix.core.Error.Cycle { path } => {
+                assert path.len() == 4u64
+                assert path[0u64].name == "a"
+                assert path[1u64].name == "b"
+                assert path[2u64].name == "c"
+                assert path[3u64].name == "a"
+            }
+            _ => assert false,
+        },
+    }
+}
+
+test "gate G2: self-cycle path is [q, q]" {
+    let a: cicatrix.graph.Active = cicatrix.graph.Active.new()
+    let q: cicatrix.core.Slot = g2_slot("q")
+    g2_expect_ok(cicatrix.graph.Active.enter(mut a, q), 1u64)
+    match cicatrix.graph.Active.enter(mut a, q) {
+        .Ok(_) => assert false,
+        .Err(err) => match err {
+            cicatrix.core.Error.Cycle { path } => {
+                assert path.len() == 2u64
+                assert path[0u64].name == "q"
+                assert path[1u64].name == "q"
+            }
+            _ => assert false,
+        },
+    }
+}
+
+test "gate G2: a failed enter leaves depth, top and path unchanged" {
+    let a: cicatrix.graph.Active = cicatrix.graph.Active.new()
+    let sa: cicatrix.core.Slot = g2_slot("a")
+    let sb: cicatrix.core.Slot = g2_slot("b")
+    g2_expect_ok(cicatrix.graph.Active.enter(mut a, sa), 1u64)
+    g2_expect_ok(cicatrix.graph.Active.enter(mut a, sb), 2u64)
+    match cicatrix.graph.Active.enter(mut a, sa) {
+        .Ok(_) => assert false,
+        .Err(_) => assert cicatrix.graph.Active.depth(a) == 2u64,
+    }
+    assert cicatrix.graph.Active.depth(a) == 2u64
+    g2_expect_top(a, sb)
+    let p: Vec<cicatrix.core.QueryId> = cicatrix.graph.Active.path(a)
+    assert p.len() == 2u64
+    assert p[0u64].name == "a"
+    assert p[1u64].name == "b"
+}
+
+test "gate G2: leave on an empty stack is a no-op" {
+    let a: cicatrix.graph.Active = cicatrix.graph.Active.new()
+    cicatrix.graph.Active.leave(mut a)
+    assert cicatrix.graph.Active.depth(a) == 0u64
+    assert cicatrix.graph.Active.top(a).is_none()
+}
+
+test "gate G2: top returns the most recent slot and None when empty" {
+    let a: cicatrix.graph.Active = cicatrix.graph.Active.new()
+    assert cicatrix.graph.Active.top(a).is_none()
+    let s1: cicatrix.core.Slot = g2_slot("one")
+    let s2: cicatrix.core.Slot = g2_slot("two")
+    g2_expect_ok(cicatrix.graph.Active.enter(mut a, s1), 1u64)
+    g2_expect_top(a, s1)
+    g2_expect_ok(cicatrix.graph.Active.enter(mut a, s2), 2u64)
+    g2_expect_top(a, s2)
+    cicatrix.graph.Active.leave(mut a)
+    g2_expect_top(a, s1)
+}
+
+test "gate G2: contains tracks active slots and path stays root first" {
+    let a: cicatrix.graph.Active = cicatrix.graph.Active.new()
+    let sa: cicatrix.core.Slot = g2_slot("a")
+    let sb: cicatrix.core.Slot = g2_slot("b")
+    let sz: cicatrix.core.Slot = g2_slot("z")
+    g2_expect_ok(cicatrix.graph.Active.enter(mut a, sa), 1u64)
+    g2_expect_ok(cicatrix.graph.Active.enter(mut a, sb), 2u64)
+    assert cicatrix.graph.Active.contains(a, sa) == true
+    assert cicatrix.graph.Active.contains(a, sz) == false
+    let p: Vec<cicatrix.core.QueryId> = cicatrix.graph.Active.path(a)
+    assert p.len() == 2u64
+    assert p[0u64].name == "a"
+    assert p[1u64].name == "b"
+    cicatrix.graph.Active.leave(mut a)
+    assert cicatrix.graph.Active.contains(a, sb) == false
+    let p2: Vec<cicatrix.core.QueryId> = cicatrix.graph.Active.path(a)
+    assert p2.len() == 1u64
+    assert p2[0u64].name == "a"
+}
+
+test "gate G2: 200 nested enter and leave round-trip back to depth zero" {
+    let a: cicatrix.graph.Active = cicatrix.graph.Active.new()
+    for i in 0..200u64 {
+        let s: cicatrix.core.Slot = g2_slot(std.text.show(i))
+        g2_expect_ok(cicatrix.graph.Active.enter(mut a, s), i + 1u64)
+    }
+    assert cicatrix.graph.Active.depth(a) == 200u64
+    assert cicatrix.graph.Active.path(a).len() == 200u64
+    for i in 0..200u64 {
+        cicatrix.graph.Active.leave(mut a)
+    }
+    assert cicatrix.graph.Active.depth(a) == 0u64
+    assert cicatrix.graph.Active.top(a).is_none()
+}
+
+test "gate G2: decide is Fresh when verified at now" {
+    let deps: Vec<cicatrix.core.Dep> = Vec.new<cicatrix.core.Dep>()
+    deps.push(g2_dep("d", 1u64))
+    let now: cicatrix.core.Stamp = cicatrix.core.Stamp { epoch: 1u64, seq: 4u64 }
+    let e: cicatrix.memo.Entry = g2_entry(deps, now)
+    assert cicatrix.graph.decide(e, now) == cicatrix.graph.Decision.Fresh
+}
+
+test "gate G2: decide is Recompute when the dependency list is empty" {
+    let deps: Vec<cicatrix.core.Dep> = Vec.new<cicatrix.core.Dep>()
+    let old: cicatrix.core.Stamp = cicatrix.core.Stamp { epoch: 0u64, seq: 1u64 }
+    let now: cicatrix.core.Stamp = cicatrix.core.Stamp { epoch: 1u64, seq: 4u64 }
+    let e: cicatrix.memo.Entry = g2_entry(deps, old)
+    assert cicatrix.graph.decide(e, now) == cicatrix.graph.Decision.Recompute
+}
+
+test "gate G2: decide is Validate when deps exist and verification is older" {
+    let deps: Vec<cicatrix.core.Dep> = Vec.new<cicatrix.core.Dep>()
+    deps.push(g2_dep("d", 1u64))
+    let old: cicatrix.core.Stamp = cicatrix.core.Stamp { epoch: 0u64, seq: 1u64 }
+    let now: cicatrix.core.Stamp = cicatrix.core.Stamp { epoch: 0u64, seq: 2u64 }
+    let e: cicatrix.memo.Entry = g2_entry(deps, old)
+    assert cicatrix.graph.decide(e, now) == cicatrix.graph.Decision.Validate
+}
+
+test "gate G2: dep_changed is strict greater than since" {
+    let d: cicatrix.core.Dep = g2_dep("d", 5u64)
+    let equal: cicatrix.core.Stamp = cicatrix.core.Stamp { epoch: 0u64, seq: 5u64 }
+    let before: cicatrix.core.Stamp = cicatrix.core.Stamp { epoch: 0u64, seq: 4u64 }
+    let after: cicatrix.core.Stamp = cicatrix.core.Stamp { epoch: 0u64, seq: 6u64 }
+    let later_epoch: cicatrix.core.Stamp = cicatrix.core.Stamp { epoch: 1u64, seq: 0u64 }
+    assert cicatrix.graph.dep_changed(d, equal) == false
+    assert cicatrix.graph.dep_changed(d, before) == true
+    assert cicatrix.graph.dep_changed(d, after) == false
+    assert cicatrix.graph.dep_changed(d, later_epoch) == false
+}
+
+test "gate G2: first_changed returns the first moved dep in declaration order" {
+    let deps: Vec<cicatrix.core.Dep> = Vec.new<cicatrix.core.Dep>()
+    deps.push(g2_dep("d1", 1u64))
+    deps.push(g2_dep("d2", 5u64))
+    deps.push(g2_dep("d3", 3u64))
+    let since: cicatrix.core.Stamp = cicatrix.core.Stamp { epoch: 0u64, seq: 2u64 }
+    match cicatrix.graph.first_changed(deps, since) {
+        .Some(d) => assert d.query.name == "d2",
+        .None => assert false,
+    }
+}
+
+test "gate G2: first_changed returns None when nothing moved" {
+    let deps: Vec<cicatrix.core.Dep> = Vec.new<cicatrix.core.Dep>()
+    deps.push(g2_dep("d1", 1u64))
+    deps.push(g2_dep("d2", 2u64))
+    let since: cicatrix.core.Stamp = cicatrix.core.Stamp { epoch: 0u64, seq: 5u64 }
+    assert cicatrix.graph.first_changed(deps, since).is_none()
+}
+
+test "gate G2: stale_deps keeps declaration order and filters unchanged deps" {
+    let deps: Vec<cicatrix.core.Dep> = Vec.new<cicatrix.core.Dep>()
+    deps.push(g2_dep("d1", 1u64))
+    deps.push(g2_dep("d2", 5u64))
+    deps.push(g2_dep("d3", 3u64))
+    deps.push(g2_dep("d4", 9u64))
+    let since: cicatrix.core.Stamp = cicatrix.core.Stamp { epoch: 0u64, seq: 2u64 }
+    let stale: Vec<cicatrix.core.Dep> = cicatrix.graph.stale_deps(deps, since)
+    assert stale.len() == 3u64
+    assert stale[0u64].query.name == "d2"
+    assert stale[1u64].query.name == "d3"
+    assert stale[2u64].query.name == "d4"
+}
