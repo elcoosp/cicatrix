@@ -541,7 +541,8 @@ assert the median rather than a single jittery sample (R17).
 ## 14. Deferred (not in v0.1)
 
 - Per-query budgets inside the engine (allocation accounting beyond the B1 `@budget` probe).
-- Incremental serialization of the dependency graph as one file (v0.1 is one record per slot).
-- Cross-process shared memo stores / file locking.
-- Query cancellation by token per call (only snapshot-level `cancel`).
 - A `pkg/verify` proof object for the validation decision (the model oracle in R12 is the evidence).
+
+Shipped after the first draft: one-file graph serialization and restore (the `CICX` index, R20), a
+cross-process store lock with stale reclaim (R22, ADR-006), and per-call cancellation tokens
+(`Runtime.token`, `Snapshot.get_with_token`, R21).
