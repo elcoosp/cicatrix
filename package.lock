@@ -1,3 +1,13 @@
 Lock {
-  deps: []
+  deps: [
+    LockedDep {
+      name: "thrombin"
+      url: "https://github.com/elcoosp/thrombin"
+      version: "0.1.0"
+      ref: "refs/tags/v0.1.0"
+      commit: "1a7af132ccdcabc65f07e1fe7132623f0f6fa629"
+      hash: "blake3:1002e04bf59d5e60cfb4eb7cdb13ef70d93b26460663d6a5eef6df1043a877d7"
+      path: "thrombin"
+    }
+  ]
 }
