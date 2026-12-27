@@ -1,0 +1,135 @@
+namespace cicatrix.gates
+
+// Gate G18 — R18 perf follow-up: the cell index and the entry table are co-located by cell
+// hash, so a warm hit takes one shard lock. Re-runs B1, B5 and B6 three times each against
+// slo.toml, plus the SharedSnapshot cached-DAG validation regression fixed in this lane.
+
+priv fn g18_load() -> Map<str, u64> needs { std.sys.Fs } {
+    let out: Map<str, u64> = Map.new<str, u64>()
+    let text: str = try {
+        std.sys.Fs.read_text("slo.toml")?
+    } catch {
+        e => { let _ = e; "" }
+    }
+    for line in text.lines() {
+        let t: str = line.trim()
+        if t.len() > 0u64 {
+            if !t.starts_with("#") {
+                let eq: u64 = t.find("=") ?? 0u64
+                if eq > 0u64 && eq < t.len() {
+                    let k: str = t[0u64..eq].trim()
+                    let v: str = t[eq + 1u64..t.len()].trim()
+                    let n: u64 = std.num.parse_u64(v) ?? 0u64
+                    out.insert(k, n)
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn g18_get(slo: Map<str, u64>, key: str) -> u64 {
+    slo.lookup(key) ?? 0u64
+}
+
+test "gate G18: B1 median ns/hit meets slo.toml across three re-runs" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let slo: Map<str, u64> = g18_load()
+        let limit: u64 = g18_get(slo, "b1_max_ns_per_hit")
+        for i in 0..3u64 {
+            let o: cicatrix.bench.B1Outcome = cicatrix.bench.b1_warm()?
+            assert o.entries == g18_get(slo, "b1_entries")
+            assert o.hits == g18_get(slo, "b1_hits")
+            assert o.built
+            assert o.per_hit_median <= limit
+        }
+    }
+}
+
+test "gate G18: B5 median speedup meets slo.toml across three re-runs" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let slo: Map<str, u64> = g18_load()
+        let limit: u64 = g18_get(slo, "b5_min_speedup_milli")
+        for i in 0..3u64 {
+            let o: cicatrix.bench.B5Outcome = cicatrix.bench.b5_parallel()?
+            assert o.matched
+            assert o.serial_sum == 100_160_000u64
+            assert o.speedup_milli_median >= limit
+        }
+    }
+}
+
+test "gate G18: B6 median restore meets slo.toml across three re-runs" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let slo: Map<str, u64> = g18_load()
+        let limit: u64 = g18_get(slo, "b6_max_restore_ms") * 1_000_000u64
+        let nans: Vec<u64> = Vec.new<u64>()
+        for i in 0..3u64 {
+            let o: cicatrix.bench.B6Outcome = cicatrix.bench.b6_restore()?
+            assert o.entries == g18_get(slo, "b6_entries")
+            assert o.cold_executions == o.entries - 1u64
+            assert o.warm_executions * 1000u64 <= o.cold_executions * g18_get(slo, "b6_max_cold_permille")
+            assert o.value_ok
+            nans.push(o.restore_nanos)
+        }
+        nans.sort()
+        assert nans.len() == 3u64
+        assert nans[1u64] <= limit
+    }
+}
+
+@derive(Copy)
+priv struct G18Inner {}
+impl cicatrix.engine.Query for G18Inner {
+    fn spec() -> cicatrix.core.Spec {
+        cicatrix.core.Spec { name: "g18_inner", version: 1u32, kind: .Derived, durability: .Low }
+    }
+    fn compute(db: cicatrix.engine.Db, key: cicatrix.core.Key) -> cicatrix.core.Value fails { cicatrix.core.Error } {
+        let v = cicatrix.engine.Db.get_by(db, cicatrix.core.QueryId { name: "g18_in", version: 1u32 }, key)?
+        let n: u64 = cicatrix.core.Value.as_u64(v) ?? 0u64
+        cicatrix.core.Value.from_u64(n + 1u64)
+    }
+}
+
+@derive(Copy)
+priv struct G18Root {}
+impl cicatrix.engine.Query for G18Root {
+    fn spec() -> cicatrix.core.Spec {
+        cicatrix.core.Spec { name: "g18_root", version: 1u32, kind: .Derived, durability: .Low }
+    }
+    fn compute(db: cicatrix.engine.Db, key: cicatrix.core.Key) -> cicatrix.core.Value fails { cicatrix.core.Error } {
+        let v = cicatrix.engine.Db.get<G18Inner>(db, key)?
+        let n: u64 = cicatrix.core.Value.as_u64(v) ?? 0u64
+        cicatrix.core.Value.from_u64(n + 1u64)
+    }
+}
+
+test "gate G18: SharedSnapshot validates a suspect derived dependency after a set" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let rt: cicatrix.engine.Runtime = cicatrix.engine.Runtime.new(cicatrix.engine.Options {})?
+        defer { let _ = try { cicatrix.engine.Runtime.close(move rt)? } catch { e => { let _ = e; 0u64 } } }
+        let input: cicatrix.core.QueryId = cicatrix.engine.Runtime.input(mut rt, cicatrix.core.Spec {
+            name: "g18_in", version: 1u32, kind: .Input, durability: .Low,
+        })?
+        let _ = cicatrix.engine.Runtime.declare<G18Inner>(mut rt)?
+        let _ = cicatrix.engine.Runtime.declare<G18Root>(mut rt)?
+        let key: cicatrix.core.Key = cicatrix.core.Key.from_u64(7u64)
+        let _ = cicatrix.engine.Runtime.set(mut rt, input, key, cicatrix.core.Value.from_u64(10u64))?
+        let s0: cicatrix.engine.Snapshot = cicatrix.engine.Runtime.snapshot(rt)?
+        defer cicatrix.engine.Snapshot.close(move s0)
+        let cold = cicatrix.engine.Snapshot.get<G18Root>(s0, key)?
+        assert cicatrix.core.Value.as_u64(cold) == Option.Some(12u64)
+        let _ = cicatrix.engine.Runtime.set(mut rt, input, key, cicatrix.core.Value.from_u64(20u64))?
+        let ss: cicatrix.engine.SharedSnapshot = cicatrix.engine.Runtime.shared_snapshot(rt)?
+        defer cicatrix.engine.SharedSnapshot.close(move ss)
+        let res: Result<cicatrix.core.Value, cicatrix.core.Error> = try {
+            Result.Ok(cicatrix.engine.SharedSnapshot.get<G18Root>(ss, key)?)
+        } catch {
+            e => Result.Err(e)
+        }
+        match res {
+            .Ok(v) => assert cicatrix.core.Value.as_u64(v) == Option.Some(22u64),
+            .Err(_) => assert false,
+        }
+    }
+}
