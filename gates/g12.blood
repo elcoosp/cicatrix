@@ -1,0 +1,348 @@
+namespace cicatrix.gates
+
+// ---------------------------------------------------------------------------------------------
+// Helpers for gate G12 (R12: model oracle, determinism M1, record fuzzing M4, clean tree M6).
+// ---------------------------------------------------------------------------------------------
+
+priv fn m4_same_bytes(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn m4_entry(seed: u64) -> cicatrix.memo.Entry {
+    let rng: std.rand.Rng = std.rand.seeded(seed)
+    let dep_count: u64 = rng.below(3u64)
+    let vlen: u64 = rng.below(65u64)
+    let value: Vec<u8> = Vec.with_capacity<u8>(vlen)
+    for _j in 0..vlen {
+        value.push(rng.below(256u64).to_u8())
+    }
+    let version: u32 = (1u64 + rng.below(4u64)).to_u32()
+    let e: cicatrix.memo.Entry = cicatrix.memo.Entry.new(
+        cicatrix.core.QueryId { name: "m4_q${seed % 17u64}", version: version },
+        cicatrix.core.fingerprint_str("m4-key-${seed}"),
+        value,
+        cicatrix.core.Stamp { epoch: 1u64 + rng.below(3u64), seq: rng.below(1000u64) },
+    )
+    e.verified_at = cicatrix.core.Stamp { epoch: 1u64, seq: rng.below(1000u64) }
+    let dur_pick: u64 = rng.below(3u64)
+    if dur_pick == 0u64 {
+        e.durability = .Low
+    } else if dur_pick == 1u64 {
+        e.durability = .Medium
+    } else {
+        e.durability = .High
+    }
+    e.executions = (1u64 + rng.below(50u64)).to_u32()
+    e.dirty = false
+    for d in 0..dep_count {
+        e.deps.push(cicatrix.core.Dep {
+            query: cicatrix.core.QueryId { name: "m4_d${d}", version: 1u32 },
+            key: cicatrix.core.fingerprint_str("m4-dep-${seed}-${d}"),
+            changed_at: cicatrix.core.Stamp { epoch: 2u64, seq: d },
+        })
+    }
+    e
+}
+
+priv fn model_workspace_root() -> str needs { std.sys.Fs } {
+    let candidates: Vec<str> = Vec.new<str>()
+    candidates.push(".")
+    candidates.push("..")
+    candidates.push("../..")
+    for c in candidates {
+        let probe: str = std.path.join(c, "cicatrix.blood")
+        let exists: bool = try { std.sys.Fs.exists(probe)? } catch { e => { let _ = e; false } }
+        if exists { return c.clone() }
+    }
+    "."
+}
+
+priv fn model_scan_file(path: str, mut hits: Vec<str>) -> u64 needs { std.sys.Fs } fails { cicatrix.core.Error } {
+    let rr: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(path)
+    let bytes: Vec<u8> = match rr {
+        .Ok(v) => v,
+        .Err(_) => return 0u64,
+    }
+    let ur: Result<str, std.Malformed> = try std.text.from_utf8(bytes)
+    let text: str = match ur {
+        .Ok(s) => s,
+        .Err(_) => "",
+    }
+    if text.contains("fail .Unimplemented") {
+        hits.push(path.clone())
+    }
+    1u64
+}
+
+priv fn model_scan_tree(dir: str, mut hits: Vec<str>) -> u64 needs { std.sys.Fs } fails { cicatrix.core.Error } {
+    let lr: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try std.sys.Fs.list(dir)
+    let entries: Vec<std.sys.DirEntry> = match lr {
+        .Ok(v) => v,
+        .Err(_) => return 0u64,
+    }
+    let count: u64 = 0u64
+    for ent in entries {
+        let name: str = ent.name.clone()
+        let p: str = std.path.join(dir, name)
+        if ent.kind == std.sys.FileKind.Dir {
+            if name != ".git" && name != "target" && name != ".capy" && name != "node_modules" {
+                count = count + model_scan_tree(p, mut hits)?
+            }
+        } else if name.ends_with(".blood") {
+            count = count + model_scan_file(p, mut hits)?
+        }
+    }
+    count
+}
+
+priv fn model_vm_pin() -> bool {
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        scope {
+            let f = fork { 1u64 }
+            std.tasks.Task.join_ok(move f) == 1u64
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// R12: naive recompute oracle and seeded random DAG generator.
+// ---------------------------------------------------------------------------------------------
+
+test "gate G12: the naive oracle evaluates a hand-built diamond from scratch" {
+    let nodes: Vec<ModelNodeSpec> = Vec.new<ModelNodeSpec>()
+    nodes.push(ModelNodeSpec { is_input: true, op: 0u8, degree: 0u8, child1: 0u64, child2: 0u64 })
+    nodes.push(ModelNodeSpec { is_input: true, op: 0u8, degree: 0u8, child1: 0u64, child2: 0u64 })
+    nodes.push(ModelNodeSpec { is_input: false, op: MODEL_OP_SUM, degree: 2u8, child1: 0u64, child2: 1u64 })
+    nodes.push(ModelNodeSpec { is_input: false, op: MODEL_OP_SAT, degree: 1u8, child1: 2u64, child2: 0u64 })
+    let inputs: Vec<u64> = Vec.new<u64>()
+    inputs.push(0u64)
+    inputs.push(1u64)
+    let dag: ModelDag = ModelDag { nodes: nodes, inputs: inputs }
+    let values: Vec<u64> = Vec.filled<u64>(4u64, 0u64)
+    values[0u64] = 3u64
+    values[1u64] = 4u64
+    let got: Vec<u64> = model_oracle(dag, values)
+    assert got[0u64] == 3u64
+    assert got[1u64] == 4u64
+    assert got[2u64] == 7u64
+    assert got[3u64] == 2u64
+}
+
+test "gate G12: the seeded DAG generator is deterministic, topological and fan-in at most two" {
+    let dag: ModelDag = model_generate(12345u64, 200u64)
+    assert dag.nodes.len() == 200u64
+    assert dag.inputs.len() >= 1u64
+    let ok_topo: bool = true
+    let ok_deg: bool = true
+    let ok_inputs: bool = true
+    for i in 0..dag.nodes.len() {
+        let spec: ModelNodeSpec = dag.nodes[i].clone()
+        if spec.is_input {
+            if spec.degree != 0u8 { ok_deg = false }
+        } else {
+            if spec.degree < 1u8 || spec.degree > 2u8 { ok_deg = false }
+            if spec.child1 >= i { ok_topo = false }
+            if spec.degree == 2u8 {
+                if spec.child2 >= i { ok_topo = false }
+                if spec.child2 == spec.child1 { ok_inputs = false }
+            }
+        }
+    }
+    assert ok_topo
+    assert ok_deg
+    assert ok_inputs
+    let again: ModelDag = model_generate(12345u64, 200u64)
+    let same: bool = true
+    if again.nodes.len() != dag.nodes.len() { same = false }
+    for i in 0..dag.nodes.len() {
+        let a: ModelNodeSpec = dag.nodes[i].clone()
+        let b: ModelNodeSpec = again.nodes[i].clone()
+        if a.is_input != b.is_input || a.op != b.op || a.degree != b.degree || a.child1 != b.child1 || a.child2 != b.child2 {
+            same = false
+        }
+    }
+    assert same
+    let capped: ModelDag = model_generate(99u64, 500u64)
+    assert capped.nodes.len() == 200u64
+}
+
+test "gate G12: a 200-node random DAG matches the naive oracle after every edit" {
+    provide { std.sys.MemFs } {
+        let checked: u64 = model_check_case(0xcafe_f00du64, 200u64, 4u64, 0u64)?
+        assert checked == 4u64
+    }
+}
+
+test "gate G12: 500 random DAGs match the naive oracle after every edit" {
+    provide { std.sys.MemFs } {
+        let cases: u64 = 0u64
+        let edits: u64 = 0u64
+        for c in 0..500u64 {
+            let seed: u64 = 0x5eed_0000u64 + c
+            let n: u64 = 4u64 + (seed % 16u64)
+            let e: u64 = 2u64 + (seed % 3u64)
+            edits = edits + model_check_case(seed, n, e, 0u64)?
+            cases = cases + 1u64
+        }
+        assert cases == 500u64
+        assert edits >= 200u64
+    }
+}
+
+test "gate G12: a generated DAG's cold engine values equal the oracle on every node" {
+    provide { std.sys.MemFs } {
+        let dag: ModelDag = model_random_dag(0x1234u64, 60u64)
+        assert dag.nodes.len() >= 4u64
+        assert model_cold_case(0x1234u64, dag.nodes.len())?
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// M1: determinism of rendered event logs.
+// ---------------------------------------------------------------------------------------------
+
+test "gate G12: replaying one seeded workload twice renders identical event logs (M1)" {
+    assert model_vm_pin()
+    provide { std.sys.MemFs } {
+        let first: Vec<str> = model_event_log(0x4242_4242u64, 24u64, 6u64)?
+        let second: Vec<str> = model_event_log(0x4242_4242u64, 24u64, 6u64)?
+        assert first.len() == second.len()
+        assert first.len() > 0u64
+        let same: bool = true
+        for i in 0..first.len() {
+            if first[i] != second[i] { same = false }
+        }
+        assert same
+    }
+}
+
+test "gate G12: the replayed workload emits executions, validations and cutoffs (M1)" {
+    assert model_vm_pin()
+    provide { std.sys.MemFs } {
+        let first: Vec<str> = model_cutoff_log(0x4242_4242u64)?
+        let second: Vec<str> = model_cutoff_log(0x4242_4242u64)?
+        assert first.len() == second.len()
+        let same: bool = true
+        for i in 0..first.len() {
+            if first[i] != second[i] { same = false }
+        }
+        assert same
+        let has_exec: bool = false
+        let has_validate: bool = false
+        let has_cutoff: bool = false
+        for line in first {
+            if line.starts_with("exec ") { has_exec = true }
+            if line.starts_with("validate ") { has_validate = true }
+            if line.starts_with("cutoff ") { has_cutoff = true }
+        }
+        assert has_exec
+        assert has_validate
+        assert has_cutoff
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// M4: record fuzzing — fail-closed decode over random and corrupted records.
+// ---------------------------------------------------------------------------------------------
+
+test "gate G12: 2,000 random buffers of lengths 0..=512 never trap and Some re-encodes byte-exact (M4)" {
+    let rng: std.rand.Rng = std.rand.seeded(0xc1c1_c1c1u64)
+    let buffers: u64 = 0u64
+    let some_count: u64 = 0u64
+    let consistent: bool = true
+    let byte_exact: bool = true
+    for i in 0..2000u64 {
+        let len: u64 = if i < 513u64 { i } else { rng.below(513u64) }
+        let buf: Vec<u8> = Vec.with_capacity<u8>(len)
+        for _j in 0..len {
+            buf.push(rng.below(256u64).to_u8())
+        }
+        let decoded: Option<cicatrix.memo.Entry> = cicatrix.disk.decode_record(buf.view_of())
+        let is_valid: bool = cicatrix.disk.classify_record(buf.view_of()) == cicatrix.disk.RecordClass.Valid
+        if decoded.is_some() != is_valid { consistent = false }
+        match decoded {
+            .Some(e) => {
+                some_count = some_count + 1u64
+                let again: Vec<u8> = cicatrix.disk.encode_record(e)
+                if !m4_same_bytes(buf.view_of(), again.view_of()) { byte_exact = false }
+            },
+            .None => {}
+        }
+        buffers = buffers + 1u64
+    }
+    assert buffers == 2000u64
+    assert consistent
+    assert byte_exact
+    let _ = some_count
+}
+
+test "gate G12: 200 random valid records round-trip byte-exact and reject a single flipped byte (M4)" {
+    let exact_ok: bool = true
+    let corrupt_ok: bool = true
+    let decoded_ok: u64 = 0u64
+    for i in 0..200u64 {
+        let e: cicatrix.memo.Entry = m4_entry(9000u64 + i)
+        let rec: Vec<u8> = cicatrix.disk.encode_record(e)
+        match cicatrix.disk.decode_record(rec.view_of()) {
+            .Some(got) => {
+                decoded_ok = decoded_ok + 1u64
+                let again: Vec<u8> = cicatrix.disk.encode_record(got)
+                if !m4_same_bytes(rec.view_of(), again.view_of()) { exact_ok = false }
+                let pos: u64 = i % rec.len()
+                let bad: Vec<u8> = rec.clone()
+                bad[pos] = bad[pos] ^ 1u8
+                if cicatrix.disk.decode_record(bad.view_of()).is_some() { corrupt_ok = false }
+                if cicatrix.disk.classify_record(bad.view_of()) != cicatrix.disk.RecordClass.Corrupt { corrupt_ok = false }
+            },
+            .None => { exact_ok = false }
+        }
+    }
+    assert decoded_ok == 200u64
+    assert exact_ok
+    assert corrupt_ok
+}
+
+test "gate G12: every truncation of a random valid record decodes to None (M4)" {
+    let accepted_truncated: bool = false
+    for i in 0..8u64 {
+        let e: cicatrix.memo.Entry = m4_entry(12000u64 + i)
+        let rec: Vec<u8> = cicatrix.disk.encode_record(e)
+        for n in 0..rec.len() {
+            let cut: Vec<u8> = rec.slice(0u64, n)
+            if cicatrix.disk.decode_record(cut.view_of()).is_some() { accepted_truncated = true }
+        }
+    }
+    assert !accepted_truncated
+}
+
+// ---------------------------------------------------------------------------------------------
+// M6: no shipped path returns Error.Unimplemented.
+// ---------------------------------------------------------------------------------------------
+
+test "gate G12: no lane package contains fail .Unimplemented (M6)" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let root: str = model_workspace_root()
+        let lanes: Vec<str> = Vec.new<str>()
+        lanes.push("core")
+        lanes.push("memo")
+        lanes.push("graph")
+        lanes.push("engine")
+        lanes.push("disk")
+        lanes.push("obs")
+        lanes.push("cli")
+        lanes.push("bench")
+        lanes.push("examples")
+        let hits: Vec<str> = Vec.new<str>()
+        let scanned: u64 = 0u64
+        for lane in lanes {
+            let dir: str = std.path.join(root, lane)
+            scanned = scanned + model_scan_tree(dir, mut hits)?
+        }
+        assert hits.len() == 0u64
+        assert scanned >= 10u64
+    }
+}
