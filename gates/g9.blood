@@ -1,0 +1,377 @@
+namespace cicatrix.gates
+
+// ---------------------------------------------------------------------------------------------
+// Fixtures for gate G9 (R9: the `cicatrix` CLI). Every fixture entry is built through
+// `Entry.new` and written through `cicatrix.disk.Store.put`, never by hand-shaped record bytes.
+// ---------------------------------------------------------------------------------------------
+
+priv fn st9(epoch: u64, seq: u64) -> cicatrix.core.Stamp {
+    cicatrix.core.Stamp { epoch: epoch, seq: seq }
+}
+
+priv fn q9(name: str, version: u32) -> cicatrix.core.QueryId {
+    cicatrix.core.QueryId { name: name.clone(), version: version }
+}
+
+priv fn e9(
+    name: str,
+    version: u32,
+    key_seed: str,
+    value: str,
+    durability: cicatrix.core.Durability,
+    changed: cicatrix.core.Stamp,
+    verified: cicatrix.core.Stamp,
+    executions: u32,
+) -> cicatrix.memo.Entry {
+    let e: cicatrix.memo.Entry = cicatrix.memo.Entry.new(
+        q9(name, version),
+        cicatrix.core.fingerprint_str(key_seed),
+        std.bytes.of_str(value),
+        changed,
+    )
+    e.verified_at = verified
+    e.durability = durability
+    e.executions = executions
+    e.dirty = false
+    e
+}
+
+priv fn source9() -> cicatrix.memo.Entry {
+    e9("source", 1u32, "alpha", "x", .Low, st9(1u64, 1u64), st9(1u64, 1u64), 1u32)
+}
+
+priv fn tokens9() -> cicatrix.memo.Entry {
+    let e: cicatrix.memo.Entry = e9("tokens", 1u32, "alpha", "ab", .Medium, st9(1u64, 2u64), st9(2u64, 4u64), 2u32)
+    e.deps.push(cicatrix.core.Dep {
+        query: q9("source", 1u32),
+        key: cicatrix.core.fingerprint_str("alpha"),
+        changed_at: st9(1u64, 1u64),
+    })
+    e
+}
+
+priv fn names9() -> cicatrix.memo.Entry {
+    let e: cicatrix.memo.Entry = e9("names", 2u32, "beta", "xyz", .High, st9(2u64, 3u64), st9(2u64, 2u64), 5u32)
+    e.deps.push(cicatrix.core.Dep {
+        query: q9("tokens", 1u32),
+        key: cicatrix.core.fingerprint_str("alpha"),
+        changed_at: st9(2u64, 3u64),
+    })
+    e.deps.push(cicatrix.core.Dep {
+        query: q9("source", 1u32),
+        key: cicatrix.core.fingerprint_str("alpha"),
+        changed_at: st9(1u64, 1u64),
+    })
+    e
+}
+
+/// Writes the three-entry fixture store (source, tokens, names) under `dir`.
+priv fn fixture9(dir: str) needs { std.sys.Fs } fails { cicatrix.core.Error } {
+    let s: cicatrix.disk.Store = cicatrix.disk.Store.open(cicatrix.disk.Options { dir: dir.clone() })?
+    cicatrix.disk.Store.put(mut s, source9())?
+    cicatrix.disk.Store.put(mut s, tokens9())?
+    cicatrix.disk.Store.put(mut s, names9())?
+}
+
+priv fn raw_write9(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { cicatrix.core.Error } {
+    let r: Result<(), std.sys.IoError> = try std.sys.Fs.write(path, bytes)
+    match r {
+        .Ok(_) => (),
+        .Err(e) => fail .Io { why: std.text.show(e) },
+    }
+}
+
+priv fn exists9(path: str) -> bool needs { std.sys.Fs } fails { cicatrix.core.Error } {
+    let r: Result<bool, std.sys.IoError> = try std.sys.Fs.exists(path)
+    match r {
+        .Ok(v) => v,
+        .Err(e) => fail .Io { why: std.text.show(e) },
+    }
+}
+
+priv fn key8_9(seed: str) -> str {
+    cicatrix.obs.hex8(cicatrix.core.fingerprint_str(seed))
+}
+
+priv fn hex64_9(fp: cicatrix.core.Fingerprint) -> str {
+    let out: str = ""
+    let alphabet: str = "0123456789abcdef"
+    for i in 0..32u64 {
+        let b: u64 = fp.bytes[i].to_u64()
+        out.push(alphabet[b >> 4u64 .. (b >> 4u64) + 1u64])
+        out.push(alphabet[b & 15u64 .. (b & 15u64) + 1u64])
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// version
+// ---------------------------------------------------------------------------------------------
+
+test "gate G9: version prints the facade version and store format" {
+    provide { std.sys.MemFs } {
+        let out: cicatrix.cli.Outcome = cicatrix.cli.run(["version"])
+        assert out.exit_code == 0u8
+        assert out.output == "cicatrix 0.1.0 format 1\n"
+        assert out.diagnostics == ""
+    }
+}
+
+test "gate G9: version rejects a trailing argument as a usage error" {
+    provide { std.sys.MemFs } {
+        let out: cicatrix.cli.Outcome = cicatrix.cli.run(["version", "extra"])
+        assert out.exit_code == 2u8
+        assert out.output == ""
+        assert out.diagnostics.contains("usage:")
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// inspect
+// ---------------------------------------------------------------------------------------------
+
+test "gate G9: inspect prints count, bytes, epoch and format for a populated store" {
+    provide { std.sys.MemFs } {
+        fixture9("/g9-inspect")?
+        let s: cicatrix.disk.Store = cicatrix.disk.Store.open(cicatrix.disk.Options { dir: "/g9-inspect" })?
+        let loaded: cicatrix.disk.Loaded = cicatrix.disk.Store.load_all(s)?
+        let bytes: u64 = 0u64
+        for e in loaded.entries {
+            bytes = bytes + cicatrix.disk.encode_record(e).len()
+        }
+        let out: cicatrix.cli.Outcome = cicatrix.cli.run(["inspect", "/g9-inspect"])
+        assert out.exit_code == 0u8
+        assert out.output == "count 3\nbytes ${bytes}\nepoch 0\nformat 1\n"
+    }
+}
+
+test "gate G9: inspect on a missing directory prints empty and creates nothing" {
+    provide { std.sys.MemFs } {
+        let out: cicatrix.cli.Outcome = cicatrix.cli.run(["inspect", "/g9-no-such-store"])
+        assert out.exit_code == 0u8
+        assert out.output == "empty\n"
+        assert !exists9("/g9-no-such-store")?
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// list
+// ---------------------------------------------------------------------------------------------
+
+test "gate G9: list prints one exact sorted line per entry" {
+    provide { std.sys.MemFs } {
+        fixture9("/g9-list")?
+        let a8: str = key8_9("alpha")
+        let b8: str = key8_9("beta")
+        let expected: str = "names#2 $b8 2.3 3 5 high\nsource#1 $a8 1.1 1 1 low\ntokens#1 $a8 1.2 2 2 medium\n"
+        let out: cicatrix.cli.Outcome = cicatrix.cli.run(["list", "/g9-list"])
+        assert out.exit_code == 0u8
+        assert out.output == expected
+        assert out.output.lines().len() == 3u64
+    }
+}
+
+test "gate G9: list --query filters by query name and --limit caps the output" {
+    provide { std.sys.MemFs } {
+        fixture9("/g9-list-filter")?
+        let a8: str = key8_9("alpha")
+        let b8: str = key8_9("beta")
+        let only: cicatrix.cli.Outcome = cicatrix.cli.run(["list", "/g9-list-filter", "--query", "tokens"])
+        assert only.exit_code == 0u8
+        assert only.output == "tokens#1 $a8 1.2 2 2 medium\n"
+        let one: cicatrix.cli.Outcome = cicatrix.cli.run(["list", "/g9-list-filter", "--limit", "1"])
+        assert one.exit_code == 0u8
+        assert one.output == "names#2 $b8 2.3 3 5 high\n"
+        let none: cicatrix.cli.Outcome = cicatrix.cli.run(["list", "/g9-list-filter", "--query", "absent"])
+        assert none.exit_code == 0u8
+        assert none.output == ""
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// verify
+// ---------------------------------------------------------------------------------------------
+
+test "gate G9: verify on a clean store prints the counts and exits 0" {
+    provide { std.sys.MemFs } {
+        fixture9("/g9-verify-ok")?
+        let out: cicatrix.cli.Outcome = cicatrix.cli.run(["verify", "/g9-verify-ok"])
+        assert out.exit_code == 0u8
+        assert out.output == "ok 3 corrupt 0 skipped 0\n"
+    }
+}
+
+test "gate G9: verify with one corrupted record prints corrupt 1 and exits 3" {
+    provide { std.sys.MemFs } {
+        fixture9("/g9-verify-bad")?
+        let s: cicatrix.disk.Store = cicatrix.disk.Store.open(cicatrix.disk.Options { dir: "/g9-verify-bad" })?
+        let slot: cicatrix.core.Slot = cicatrix.memo.Entry.slot(tokens9())
+        raw_write9(cicatrix.disk.Store.path_of(s, slot), [1u8, 2u8, 3u8])?
+        let out: cicatrix.cli.Outcome = cicatrix.cli.run(["verify", "/g9-verify-bad"])
+        assert out.exit_code == 3u8
+        assert out.output == "ok 2 corrupt 1 skipped 0\n"
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// gc
+// ---------------------------------------------------------------------------------------------
+
+test "gate G9: gc --dry-run reports the sweep without touching the store" {
+    provide { std.sys.MemFs } {
+        fixture9("/g9-gc-dry")?
+        let s: cicatrix.disk.Store = cicatrix.disk.Store.open(cicatrix.disk.Options { dir: "/g9-gc-dry" })?
+        let freed: u64 = cicatrix.disk.encode_record(source9()).len() + cicatrix.disk.encode_record(tokens9()).len()
+        let out: cicatrix.cli.Outcome = cicatrix.cli.run(["gc", "/g9-gc-dry", "--max-entries", "1", "--dry-run"])
+        assert out.exit_code == 0u8
+        assert out.output == "removed 2 bytes ${freed}\n"
+        assert cicatrix.disk.Store.count(s) == 3u64
+        let after: cicatrix.cli.Outcome = cicatrix.cli.run(["verify", "/g9-gc-dry"])
+        assert after.output == "ok 3 corrupt 0 skipped 0\n"
+    }
+}
+
+test "gate G9: gc --max-entries removes the lowest-priority records from disk" {
+    provide { std.sys.MemFs } {
+        fixture9("/g9-gc-real")?
+        let s: cicatrix.disk.Store = cicatrix.disk.Store.open(cicatrix.disk.Options { dir: "/g9-gc-real" })?
+        let freed: u64 = cicatrix.disk.encode_record(source9()).len() + cicatrix.disk.encode_record(tokens9()).len()
+        let out: cicatrix.cli.Outcome = cicatrix.cli.run(["gc", "/g9-gc-real", "--max-entries", "1"])
+        assert out.exit_code == 0u8
+        assert out.output == "removed 2 bytes ${freed}\n"
+        let loaded: cicatrix.disk.Loaded = cicatrix.disk.Store.load_all(s)?
+        assert loaded.entries.len() == 1u64
+        assert loaded.entries[0u64].query.name == "names"
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// explain
+// ---------------------------------------------------------------------------------------------
+
+test "gate G9: explain prints the stored trace with its reason and dependencies" {
+    provide { std.sys.MemFs } {
+        fixture9("/g9-explain")?
+        let a8: str = key8_9("alpha")
+        let b8: str = key8_9("beta")
+        let vf8: str = cicatrix.obs.hex8(cicatrix.core.fingerprint_str("xyz"))
+        let out: cicatrix.cli.Outcome = cicatrix.cli.run(["explain", "/g9-explain", "names", b8.clone()])
+        assert out.exit_code == 0u8
+        let expected: str = "names#2 $b8 value_fp=$vf8 changed_at=2.3 verified_at=2.2 durability=high executions=5\nreason computed\n  dep tokens#1 $a8 at=2.3 changed=true\n  dep source#1 $a8 at=1.1 changed=false\n"
+        assert out.output == expected
+    }
+}
+
+test "gate G9: explain accepts the full 64-char key and reports an input entry" {
+    provide { std.sys.MemFs } {
+        fixture9("/g9-explain-full")?
+        let full: str = hex64_9(cicatrix.core.fingerprint_str("alpha"))
+        let a8: str = key8_9("alpha")
+        let vf8: str = cicatrix.obs.hex8(cicatrix.core.fingerprint_str("x"))
+        let out: cicatrix.cli.Outcome = cicatrix.cli.run(["explain", "/g9-explain-full", "source", full])
+        assert out.exit_code == 0u8
+        let expected: str = "source#1 $a8 value_fp=$vf8 changed_at=1.1 verified_at=1.1 durability=low executions=1\nreason input"
+        assert out.output == "${expected}\n"
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// dot
+// ---------------------------------------------------------------------------------------------
+
+test "gate G9: dot prints the dependency graph of the store" {
+    provide { std.sys.MemFs } {
+        fixture9("/g9-dot")?
+        let a8: str = key8_9("alpha")
+        let b8: str = key8_9("beta")
+        let out: cicatrix.cli.Outcome = cicatrix.cli.run(["dot", "/g9-dot"])
+        assert out.exit_code == 0u8
+        let expected: str = "digraph cicatrix {\n  \"names#2:$b8\" [label=\"names#2\\n$b8\"];\n  \"source#1:$a8\" [label=\"source#1\\n$a8\"];\n  \"tokens#1:$a8\" [label=\"tokens#1\\n$a8\"];\n  \"names#2:$b8\" -> \"source#1:$a8\";\n  \"names#2:$b8\" -> \"tokens#1:$a8\";\n  \"tokens#1:$a8\" -> \"source#1:$a8\";\n}\n"
+        assert out.output == expected
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// errors and exit codes
+// ---------------------------------------------------------------------------------------------
+
+test "gate G9: an unknown subcommand is a usage error with exit 2" {
+    provide { std.sys.MemFs } {
+        let bad: cicatrix.cli.Outcome = cicatrix.cli.run(["frobnicate"])
+        assert bad.exit_code == 2u8
+        assert bad.output == ""
+        assert bad.diagnostics.contains("unknown subcommand frobnicate")
+        let empty: cicatrix.cli.Outcome = cicatrix.cli.run([])
+        assert empty.exit_code == 2u8
+        assert empty.diagnostics.contains("missing subcommand")
+    }
+}
+
+test "gate G9: malformed flags and missing argument values exit 2" {
+    provide { std.sys.MemFs } {
+        let no_dir: cicatrix.cli.Outcome = cicatrix.cli.run(["list"])
+        assert no_dir.exit_code == 2u8
+        let bad_limit: cicatrix.cli.Outcome = cicatrix.cli.run(["list", "/g9-x", "--limit", "nope"])
+        assert bad_limit.exit_code == 2u8
+        let dangling: cicatrix.cli.Outcome = cicatrix.cli.run(["gc", "/g9-x", "--max-entries"])
+        assert dangling.exit_code == 2u8
+        let bad_key: cicatrix.cli.Outcome = cicatrix.cli.run(["explain", "/g9-x", "source", "zz"])
+        assert bad_key.exit_code == 2u8
+        let extra: cicatrix.cli.Outcome = cicatrix.cli.run(["dot", "/g9-x", "extra"])
+        assert extra.exit_code == 2u8
+    }
+}
+
+test "gate G9: a missing store directory is a runtime error for every store command" {
+    provide { std.sys.MemFs } {
+        let list_out: cicatrix.cli.Outcome = cicatrix.cli.run(["list", "/g9-missing"])
+        assert list_out.exit_code == 1u8
+        assert list_out.output == ""
+        let verify_out: cicatrix.cli.Outcome = cicatrix.cli.run(["verify", "/g9-missing"])
+        assert verify_out.exit_code == 1u8
+        let gc_out: cicatrix.cli.Outcome = cicatrix.cli.run(["gc", "/g9-missing"])
+        assert gc_out.exit_code == 1u8
+        let explain_out: cicatrix.cli.Outcome = cicatrix.cli.run(["explain", "/g9-missing", "q", "00000000"])
+        assert explain_out.exit_code == 1u8
+        let dot_out: cicatrix.cli.Outcome = cicatrix.cli.run(["dot", "/g9-missing"])
+        assert dot_out.exit_code == 1u8
+        assert !exists9("/g9-missing")?
+    }
+}
+
+test "gate G9: explain of an absent entry is a runtime error with exit 1" {
+    provide { std.sys.MemFs } {
+        fixture9("/g9-explain-miss")?
+        let missing_key: cicatrix.cli.Outcome = cicatrix.cli.run(["explain", "/g9-explain-miss", "names", "00000000"])
+        assert missing_key.exit_code == 1u8
+        assert missing_key.output == ""
+        let missing_query: cicatrix.cli.Outcome = cicatrix.cli.run(["explain", "/g9-explain-miss", "absent", key8_9("alpha")])
+        assert missing_query.exit_code == 1u8
+        assert missing_query.output == ""
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// real filesystem
+// ---------------------------------------------------------------------------------------------
+
+test "gate G9: the CLI works against a store on a real temporary directory" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("cicatrix-g9")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        fixture9(dir)?
+        let inspected: cicatrix.cli.Outcome = cicatrix.cli.run(["inspect", dir.clone()])
+        assert inspected.exit_code == 0u8
+        assert inspected.output.starts_with("count 3\n")
+        let listed: cicatrix.cli.Outcome = cicatrix.cli.run(["list", dir.clone(), "--limit", "1"])
+        assert listed.exit_code == 0u8
+        assert listed.output.starts_with("names#2 ")
+        let verified: cicatrix.cli.Outcome = cicatrix.cli.run(["verify", dir.clone()])
+        assert verified.exit_code == 0u8
+        assert verified.output == "ok 3 corrupt 0 skipped 0\n"
+        let dotted: cicatrix.cli.Outcome = cicatrix.cli.run(["dot", dir.clone()])
+        assert dotted.exit_code == 0u8
+        assert dotted.output.starts_with("digraph cicatrix {\n")
+    }
+}
