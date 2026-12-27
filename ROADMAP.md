@@ -35,6 +35,7 @@ rows:
   - id: R21 status: done  gate: G21 deps: [R20]                   est_agent_days: 1.5  lane: cancel
   - id: R22 status: done  gate: G22 deps: [R20]                   est_agent_days: 1.5  lane: lock
   - id: R23 status: done  gate: none  deps: [R21, R22]            est_agent_days: 0.2  lane: skeleton
+  - id: R24 status: todo  gate: G24 deps: [R23]                   est_agent_days: 1    lane: timing2
 ```
 
 Status vocabulary: `todo` → `active` → `gated` (gate green, waiting on review) → `done`; `blocked: <reason>`
@@ -88,6 +89,7 @@ flowchart LR
 | `restore` | `disk/`, `engine/` (restore path only), `README.md` measured rows, `gates/g20.blood`, `evidence/G20.md` | §9, §12 | other gates |
 | `cancel` | `engine/`, `gates/g21.blood`, `evidence/G21.md` | §7, §5.4 | `disk/` |
 | `lock` | `disk/`, `gates/g22.blood`, `evidence/G22.md` | §9, §5.5 | `engine/` |
+| `timing2` | `bench/`, `gates/g10.blood`, `gates/g13.blood`, `gates/g17.blood`, `gates/g18.blood`, `gates/g20.blood`, `gates/g24.blood`, `evidence/G24.md`, `docs/decisions/` | §12 | `engine/` |
 
 Cross-lane contract changes go through `docs/decisions/ADR-NNN-*.md` **first**, then one commit touching the
 contract (the skeleton files above), then the lane that consumes it. A row that finds a missing upstream
@@ -435,6 +437,23 @@ on close, with stale-lock recovery (a lock whose epoch is older than the manifes
 ### R23 — deferred-list sync · lane `skeleton`
 
 ARCHITECTURE §14 and the README "Known limits" drop what R20–R22 shipped.
+
+### R24 — timing estimator that survives host contention · lane `timing2` · gate G24
+
+The timing gates still flake when the shared host is busy (G17/G18 lost one of four tests in a
+loaded run; G20's restore test can exceed the 30 s per-test default); the median of 5 runs is biased by
+any contended pass. Make the gate read a contention-insensitive estimator:
+
+- bench: record the **best** (minimum) pass alongside the median over N >= 5 timed passes after a warm-up
+  for B1, B5, B6 and B7 (add `*_best` fields; keep the existing fields and names);
+- gates G10, G13, G17, G18, G20 assert the best-pass estimator (the median stays in the reporting line);
+- prove it: run the release timing gates three times, and once more with a CPU-load generator running in
+  parallel (e.g. a few `yes > /dev/null` jobs), and record both in `evidence/G24.md`;
+- ADR-007 records the estimator change and why (load only ever adds time; the minimum is the unbiased
+  estimate under contention); thresholds in `slo.toml` do not change;
+- `gates/g24.blood` re-runs B1, B5, B6, B7 and asserts the best-pass estimator meets `slo.toml`.
+
+Gate G24: `blood test -k 'gate G24' --release` green three times in a row, including under load.
 
 ---
 
