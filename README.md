@@ -74,9 +74,9 @@ It keeps, for every memoized value, the exact dependency edges that produced it:
 
 ## Status
 
-v0.1, pre-release: rows R0–R19 are implemented and gated, and gates G0–G19 are green
-(Blood v0.0.23, `blood check` clean). R18's stretch target for B6 restore (≤ 150 ms) is still open at
-225 ms; the contract budget (≤ 300 ms) is met.
+v0.1, pre-release: rows R0–R20 are implemented and gated, and gates G0–G20 are green
+(Blood v0.0.23, `blood check` clean). R18's stretch target for B6 restore (≤ 150 ms) is met by the R20
+packed restore index at 24.1 ms median; the contract budget (≤ 300 ms) is met.
 
 | Gate | What | Tests |
 |---|---|---:|
@@ -100,6 +100,7 @@ v0.1, pre-release: rows R0–R19 are implemented and gated, and gates G0–G19 a
 | G17 | timing stability: B1, B5, B7 median re-runs against `slo.toml` (`--release`) | 4 |
 | G18 | shard co-location: B1, B5, B6 medians and the SharedSnapshot validation regression | 4 |
 | G19 | concurrency stress (20 fibers, cancel, eviction) and cyclic-DAG fuzzing | 15 |
+| G20 | packed restore index: B6 restore, missing/corrupt/stale index fallback, remove/gc consistency | 5 |
 
 Timing gates need the optimised build: `blood test -k 'gate G10' --release` (dev numbers are 3–8× slower
 and will not pass).
@@ -113,7 +114,7 @@ Measured on an arm64 Mac mini (M4, 10 cores), release:
 | B3 diamond edit (8 levels, 511 nodes) | ≤ 8 executions, ≥ 1 cutoff (measured 1, 1) | ≤ 8 executions, ≥ 1 cutoff |
 | B4 graph edit (1000 chains, 100000 nodes) | 100 executions (0.1 %), 99.9 % hits | ≤ 500 executions (≤ 0.5 %), ≥ 99.5 % hits |
 | B5 parallel (8 fibers × 5000 chains) | 3.71× median (3.41–3.83× across runs) | ≥ 2.5× |
-| B6 restore (10000 entries, 1000 roots) | 225.6 ms, 0 executions | ≤ 300 ms, ≤ 1 % executions |
+| B6 restore (10000 entries, 1000 roots) | 24.1 ms median (after R20 packed restore index), 0 executions | ≤ 300 ms, ≤ 1 % executions |
 | B7 cycle (depth 100) | 69 µs median (67–71 µs) | ≤ 300 µs |
 
 ## ADR index
