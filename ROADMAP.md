@@ -271,8 +271,8 @@ B7 cycle ≤ 5 µs); `slo.toml` values parsed and reported.
 
 Owns `examples/`.
 
-- Five queries over three source files: `source` (input) → `tokens` → `names` → `types` → `diagnostics`,
-  with `doc` as a second path into `types` (the diamond of ARCHITECTURE §6).
+- Seven queries over three source files: `source` (input) → `tokens` → `names` → `types` → `diagnostics`,
+  with `doc_source` (input) → `doc` as a second path into `types` (the diamond of ARCHITECTURE §6).
 - `examples/README.md` walks the edit: change one token → `tokens`, `names`, `types` recompute; a comment
   edit → `tokens` recomputes, its value fingerprint is unchanged → cutoff at `names`; `diagnostics` validated.
 
