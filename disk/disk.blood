@@ -32,6 +32,7 @@ pub struct Store {
     priv epoch: u64
     priv count: u64
     priv manifest_dirty: bool
+    priv index_present: bool
 }
 
 /// A store entry selected for garbage collection: the encoded record's eviction priority and size.
@@ -48,6 +49,11 @@ const MAGIC_2: u8 = 67u8
 const MAGIC_3: u8 = 49u8
 const TRAILER_LEN: u64 = 32u64
 const MIN_RECORD_LEN: u64 = 40u64
+const INDEX_MAGIC_0: u8 = 67u8
+const INDEX_MAGIC_1: u8 = 73u8
+const INDEX_MAGIC_2: u8 = 67u8
+const INDEX_MAGIC_3: u8 = 88u8
+const INDEX_HEADER_LEN: u64 = 40u64
 
 // ---------------------------------------------------------------------------------------------
 // Filesystem helpers: every `std.sys.Fs` failure becomes `cicatrix.core.Error.Io`.
@@ -437,6 +443,10 @@ priv fn tmp_dir(root: str) -> str {
     std.path.join(root, "tmp")
 }
 
+priv fn index_path(root: str) -> str {
+    std.path.join(root, "index")
+}
+
 /// Every `.entry` file under `<root>/entries`, sorted by path so sweeps are deterministic.
 priv fn entry_files(root: str) -> Vec<str> needs { std.sys.Fs } fails { cicatrix.core.Error } {
     let out: Vec<str> = Vec.new<str>()
@@ -465,6 +475,91 @@ priv fn count_entry_files(root: str) -> u64 needs { std.sys.Fs } fails { cicatri
 }
 
 // ---------------------------------------------------------------------------------------------
+// Packed restore index: `<dir>/index` holds length-prefixed copies of every valid CIC1 record,
+// the sweep's corrupt/skipped counts and the entry-file total, all covered by a BLAKE3 trailer.
+// `put`/`remove`/`gc` invalidate it; `Store.rebuild_index` (called by `Runtime.flush`) rewrites it.
+// A missing, stale (file-count mismatch) or corrupt index returns None and never yields a value.
+// ---------------------------------------------------------------------------------------------
+
+priv fn invalidate_index(mut s: Store) -> () needs { std.sys.Fs } fails { cicatrix.core.Error } {
+    if s.index_present {
+        let path: str = index_path(s.dir)
+        if fs_exists(path)? {
+            fs_remove(path)?
+        }
+        s.index_present = false
+    }
+}
+
+priv fn try_load_index(s: Store) -> Option<Loaded> needs { std.sys.Fs } {
+    let path: str = index_path(s.dir)
+    let er: Result<bool, std.sys.IoError> = try std.sys.Fs.exists(path)
+    match er {
+        .Ok(true) => {},
+        _ => return Option.None,
+    }
+    let rr: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(path)
+    let bytes: Vec<u8> = match rr {
+        .Ok(v) => v,
+        .Err(_) => return Option.None,
+    }
+    let total: u64 = bytes.len()
+    if total < INDEX_HEADER_LEN + TRAILER_LEN { return Option.None }
+    if bytes[0u64] != INDEX_MAGIC_0 || bytes[1u64] != INDEX_MAGIC_1 || bytes[2u64] != INDEX_MAGIC_2 || bytes[3u64] != INDEX_MAGIC_3 {
+        return Option.None
+    }
+    let end: u64 = total - TRAILER_LEN
+    let want: [u8; 32] = std.hash.blake3(bytes[0u64 .. end])
+    for i in 0..TRAILER_LEN {
+        if want[i] != bytes[end + i] { return Option.None }
+    }
+    let fmt: u32 = match read_u32_le(bytes.view_of(), 4u64, end) {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    if fmt != cicatrix.FORMAT { return Option.None }
+    let total_files: u64 = match read_u64_le(bytes.view_of(), 8u64, end) {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    let corrupt: u64 = match read_u64_le(bytes.view_of(), 16u64, end) {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    let skipped: u64 = match read_u64_le(bytes.view_of(), 24u64, end) {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    let record_count: u64 = match read_u64_le(bytes.view_of(), 32u64, end) {
+        .Some(v) => v,
+        .None => return Option.None,
+    }
+    if total_files != s.count { return Option.None }
+    if record_count > (end - INDEX_HEADER_LEN) / 8u64 { return Option.None }
+    if corrupt > total_files { return Option.None }
+    if skipped > total_files - corrupt { return Option.None }
+    if record_count != total_files - corrupt - skipped { return Option.None }
+    let entries: Vec<cicatrix.memo.Entry> = Vec.new<cicatrix.memo.Entry>()
+    let pos: u64 = INDEX_HEADER_LEN
+    for _ in 0..record_count {
+        let rlen: u64 = match read_u64_le(bytes.view_of(), pos, end) {
+            .Some(v) => v,
+            .None => return Option.None,
+        }
+        pos = pos + 8u64
+        if rlen > end - pos { return Option.None }
+        let rec: Vec<u8> = bytes[pos .. pos + rlen].to_vec()
+        match cicatrix.disk.decode_record(rec.view_of()) {
+            .Some(e) => entries.push(e),
+            .None => return Option.None,
+        }
+        pos = pos + rlen
+    }
+    if pos != end { return Option.None }
+    Option.Some(Loaded { entries: entries, corrupt: corrupt, skipped: skipped, epoch: s.epoch })
+}
+
+// ---------------------------------------------------------------------------------------------
 // Store.
 // ---------------------------------------------------------------------------------------------
 
@@ -481,7 +576,8 @@ pub fn cicatrix.disk.Store.open(options: Options) -> Store needs { std.sys.Fs } 
         write_manifest(root, 0u64)?
     }
     let count: u64 = count_entry_files(root)?
-    Store { dir: root, epoch: epoch, count: count, manifest_dirty: false }
+    let idx: bool = fs_exists(index_path(root))?
+    Store { dir: root, epoch: epoch, count: count, manifest_dirty: false, index_present: idx }
 }
 
 pub fn cicatrix.disk.Store.dir(s: Store) -> str { s.dir.clone() }
@@ -508,6 +604,7 @@ pub fn cicatrix.disk.Store.put(mut s: Store, e: cicatrix.memo.Entry) -> () needs
     fs_write(tmp, body)?
     let existed: bool = fs_exists(dest)?
     fs_rename(tmp, dest)?
+    invalidate_index(mut s)?
     if !existed { s.count = s.count + 1u64 }
     if s.manifest_dirty {
         write_manifest(s.dir, s.epoch)?
@@ -526,11 +623,48 @@ pub fn cicatrix.disk.Store.remove(mut s: Store, slot: cicatrix.core.Slot) -> boo
     let path: str = cicatrix.disk.Store.path_of(s, slot)
     if !fs_exists(path)? { return false }
     fs_remove(path)?
+    invalidate_index(mut s)?
     if s.count > 0u64 { s.count = s.count - 1u64 }
     true
 }
 
-pub fn cicatrix.disk.Store.load_all(s: Store) -> Loaded needs { std.sys.Fs } fails { cicatrix.core.Error } {
+/// Rewrites `<dir>/index` from the current entry files (atomically through `tmp/`).
+pub fn cicatrix.disk.Store.rebuild_index(mut s: Store) -> () needs { std.sys.Fs } fails { cicatrix.core.Error } {
+    let paths: Vec<str> = entry_files(s.dir)?
+    let recs: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
+    let corrupt: u64 = 0u64
+    let skipped: u64 = 0u64
+    for p in paths {
+        let bytes: Vec<u8> = fs_read(p)?
+        match cicatrix.disk.classify_record(bytes.view_of()) {
+            .Valid => recs.push(move bytes),
+            .Skipped => skipped = skipped + 1u64,
+            .Corrupt => corrupt = corrupt + 1u64,
+        }
+    }
+    let out: Vec<u8> = Vec.new<u8>()
+    out.push_byte(INDEX_MAGIC_0)
+    out.push_byte(INDEX_MAGIC_1)
+    out.push_byte(INDEX_MAGIC_2)
+    out.push_byte(INDEX_MAGIC_3)
+    out.push_u32_le(cicatrix.FORMAT)
+    out.push_u64_le(paths.len())
+    out.push_u64_le(corrupt)
+    out.push_u64_le(skipped)
+    out.push_u64_le(recs.len())
+    for r in recs {
+        out.push_u64_le(r.len())
+        out.push_bytes(r.view_of())
+    }
+    let sum: [u8; 32] = std.hash.blake3(out.view_of())
+    out.push_bytes(sum)
+    let tmp: str = std.path.join(tmp_dir(s.dir), "index")
+    fs_write(tmp, out)?
+    fs_rename(tmp, index_path(s.dir))?
+    s.index_present = true
+}
+
+priv fn sweep_load_all(s: Store) -> Loaded needs { std.sys.Fs } fails { cicatrix.core.Error } {
     let paths: Vec<str> = entry_files(s.dir)?
     let entries: Vec<cicatrix.memo.Entry> = Vec.new<cicatrix.memo.Entry>()
     let corrupt: u64 = 0u64
@@ -547,6 +681,13 @@ pub fn cicatrix.disk.Store.load_all(s: Store) -> Loaded needs { std.sys.Fs } fai
         }
     }
     Loaded { entries: entries, corrupt: corrupt, skipped: skipped, epoch: s.epoch }
+}
+
+pub fn cicatrix.disk.Store.load_all(s: Store) -> Loaded needs { std.sys.Fs } fails { cicatrix.core.Error } {
+    match try_load_index(s) {
+        .Some(loaded) => loaded,
+        .None => sweep_load_all(s)?,
+    }
 }
 
 pub fn cicatrix.disk.Store.verify(s: Store) -> VerifyReport needs { std.sys.Fs } fails { cicatrix.core.Error } {
@@ -593,6 +734,7 @@ pub fn cicatrix.disk.Store.gc(mut s: Store, max_entries: u64, dry_run: bool) -> 
             freed = freed + v.bytes
         }
         if !dry_run {
+            invalidate_index(mut s)?
             if s.count >= removed { s.count = s.count - removed } else { s.count = 0u64 }
         }
     }

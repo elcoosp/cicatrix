@@ -6,7 +6,7 @@
   </p>
   <p>
     <a href="LICENSE-MIT"><img src="https://img.shields.io/github/license/elcoosp/cicatrix?style=flat-square" alt="License"/></a>
-    <a href="ROADMAP.md"><img src="https://img.shields.io/badge/gates-19%20passing-brightgreen?style=flat-square" alt="Gates"/></a>
+    <a href="ROADMAP.md"><img src="https://img.shields.io/badge/gates-20%20passing-brightgreen?style=flat-square" alt="Gates"/></a>
     <a href="package.blood"><img src="https://img.shields.io/badge/blood-v0.0.23%2B-e0443c?style=flat-square" alt="Blood"/></a>
     <a href="slo.toml"><img src="https://img.shields.io/badge/B1-215%20ns%2Fhit-blue?style=flat-square" alt="B1 warm hit"/></a>
   </p>
@@ -163,7 +163,7 @@ passes after one warm-up; thresholds live in [slo.toml](slo.toml), the harness i
 | B3 | diamond edit: 8 levels, 511 nodes | ≤ 8 executions, ≥ 1 cutoff | 1 execution, 1 cutoff |
 | B4 | one-edit graph: 1000 chains of 100, 100000 nodes | ≤ 500 executions, ≤ 0.5 % of cold, ≥ 99.5 % hits | 100 executions, 99.9 % hits |
 | B5 | parallel: 8 fibers × 5000 chains | ≥ 2.5× | 3.7× |
-| B6 | restore: 10000 entries, 1000 roots | ≤ 300 ms, ≤ 1 % executions | 225 ms, 0 executions |
+| B6 | restore: 10000 entries, 1000 roots | ≤ 300 ms, ≤ 1 % executions | 24.1 ms, 0 executions |
 | B7 | cycle detection: depth 100 | ≤ 300 µs | 69 µs |
 
 Budgets derived from measurement are recorded as ADRs in [docs/decisions/](docs/decisions/):
@@ -177,10 +177,8 @@ Budgets derived from measurement are recorded as ADRs in [docs/decisions/](docs/
 ## Status
 
 > [!NOTE]
-> v0.1, pre-release. Every row R0–R20 of the [roadmap](ROADMAP.md) is implemented or documented as a
-> known shortfall, and gates G0–G19 are green on `main` under Blood v0.0.23 (`blood check` clean).
-> macOS arm64 is the measured host. One stretch target stays open: B6 restore ≤ 150 ms (measured 225 ms,
-> inside the 300 ms budget).
+> v0.1, pre-release. Every row R0–R20 of the [roadmap](ROADMAP.md) is implemented and gated, and gates
+> G0–G20 are green on `main` under Blood v0.0.23 (`blood check` clean). macOS arm64 is the measured host.
 
 Known limits: no cross-process locking on the store, snapshot-level (not per-call) cancellation, and the
 event ring keeps only the last `event_capacity` events.

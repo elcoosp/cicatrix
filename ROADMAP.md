@@ -29,9 +29,9 @@ rows:
   - id: R15 status: done  gate: G15 deps: [R13]                   est_agent_days: 1    lane: docs
   - id: R16 status: done  gate: G16 deps: [R13]                   est_agent_days: 2    lane: disk-hardening
   - id: R17 status: done  gate: G17 deps: [R14]                   est_agent_days: 1    lane: timing
-  - id: R18 status: "blocked: B6 restore 225ms vs 150ms target" gate: G18 deps: [R17] est_agent_days: 2 lane: perf2
+  - id: R18 status: done  gate: G18 deps: [R17]                   est_agent_days: 2    lane: perf2
   - id: R19 status: done  gate: G19 deps: [R17]                   est_agent_days: 2    lane: stress
-  - id: R20 status: todo  gate: G20 deps: [R18]                   est_agent_days: 1.5  lane: restore
+  - id: R20 status: done  gate: G20 deps: [R18]                   est_agent_days: 1.5  lane: restore
 ```
 
 Status vocabulary: `todo` → `active` → `gated` (gate green, waiting on review) → `done`; `blocked: <reason>`

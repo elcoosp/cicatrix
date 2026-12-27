@@ -1549,66 +1549,31 @@ priv fn release_world(move world: std.sync.Shared<World>) {
 // Runtime API.
 // ---------------------------------------------------------------------------------------------
 
-priv fn fs_list_dir(path: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } fails { cicatrix.core.Error } {
-    let r: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try std.sys.Fs.list(path)
-    match r {
-        .Ok(v) => v,
-        .Err(e) => fail .Io { why: std.text.show(e) },
-    }
-}
-
 priv struct FastLoad {
     entries: Vec<cicatrix.memo.Entry>
     corrupt: u64
     skipped: u64
 }
 
-priv fn fast_load(dir: str) -> FastLoad needs { std.sys.Fs } fails { cicatrix.core.Error } {
-    let paths: Vec<str> = Vec.new<str>()
-    let base: str = std.path.join(dir, "entries")
-    let shards: Vec<std.sys.DirEntry> = fs_list_dir(base)?
-    for sh in shards {
-        if sh.kind == std.sys.FileKind.Dir {
-            let sub: str = std.path.join(base, sh.name)
-            let files: Vec<std.sys.DirEntry> = fs_list_dir(sub)?
-            for f in files {
-                if f.kind != std.sys.FileKind.Dir {
-                    if f.name.ends_with(".entry") {
-                        paths.push(std.path.join(sub, f.name))
+priv fn fast_load(store: cicatrix.disk.Store) -> FastLoad needs { std.sys.Fs } fails { cicatrix.core.Error } {
+    let ld: cicatrix.disk.Loaded = cicatrix.disk.Store.load_all(store)?
+    let corrupt: u64 = ld.corrupt
+    let skipped: u64 = ld.skipped
+    let loaded: Vec<cicatrix.memo.Entry> = ld.entries
+    let by_slot: Map<cicatrix.core.Slot, cicatrix.memo.Entry> = Map.new<cicatrix.core.Slot, cicatrix.memo.Entry>()
+    std.Vec.drain_with(move loaded) { move e: cicatrix.memo.Entry =>
+        let slot: cicatrix.core.Slot = cicatrix.memo.Entry.slot(e)
+        match by_slot.lookup(slot.clone()) {
+            .Some(prev) => {
+                if e.changed_at > prev.changed_at {
+                    by_slot.insert(slot, e)
+                } else if e.changed_at == prev.changed_at {
+                    if e.value_fp > prev.value_fp {
+                        by_slot.insert(slot, e)
                     }
                 }
-            }
-        }
-    }
-    paths.sort()
-    let corrupt: u64 = 0u64
-    let skipped: u64 = 0u64
-    let by_slot: Map<cicatrix.core.Slot, cicatrix.memo.Entry> = Map.new<cicatrix.core.Slot, cicatrix.memo.Entry>()
-    for p in paths {
-        let r: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(p)
-        match r {
-            .Ok(bytes) => match cicatrix.disk.decode_record(bytes.view_of()) {
-                .Some(e) => {
-                    let slot: cicatrix.core.Slot = cicatrix.memo.Entry.slot(e)
-                    match by_slot.lookup(slot.clone()) {
-                        .Some(prev) => {
-                            if e.changed_at > prev.changed_at {
-                                by_slot.insert(slot, e)
-                            } else if e.changed_at == prev.changed_at {
-                                if e.value_fp > prev.value_fp {
-                                    by_slot.insert(slot, e)
-                                }
-                            }
-                        },
-                        .None => by_slot.insert(slot, e),
-                    }
-                },
-                .None => match cicatrix.disk.classify_record(bytes.view_of()) {
-                    .Skipped => skipped = skipped + 1u64,
-                    _ => corrupt = corrupt + 1u64,
-                },
             },
-            .Err(_) => corrupt = corrupt + 1u64,
+            .None => by_slot.insert(slot, e),
         }
     }
     let entries: Vec<cicatrix.memo.Entry> = Vec.new<cicatrix.memo.Entry>()
@@ -1641,7 +1606,7 @@ pub fn cicatrix.engine.Runtime.new(options: Options) -> Runtime needs { std.sys.
             epoch = cicatrix.disk.Store.epoch(store) + 1u64
         }
         cicatrix.disk.Store.set_epoch(mut store, epoch)
-        let fl: FastLoad = fast_load(options.dir)?
+        let fl: FastLoad = fast_load(store)?
         let FastLoad { entries: loaded, corrupt: fl_corrupt, skipped: fl_skipped } = move fl
         loaded_entries_count = loaded.len()
         loaded_corrupt = fl_corrupt
@@ -2169,6 +2134,9 @@ pub fn cicatrix.engine.Runtime.flush(mut rt: Runtime) -> u64 needs { std.sys.Fs 
                     rt.store = Option.Some(move store)
                     fail e
                 }
+            }
+            if count > 0u64 {
+                cicatrix.disk.Store.rebuild_index(mut store)?
             }
             rt.store = Option.Some(move store)
             count

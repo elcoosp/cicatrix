@@ -1,0 +1,250 @@
+namespace cicatrix.gates
+
+// Gate G20 — R20: the packed restore index closes R18's B6 stretch target. The store writes
+// <dir>/index on flush (checksummed copies of every valid CIC1 record), Store.load_all prefers it,
+// and missing/stale/corrupt indexes fall back to the per-file sweep without yielding a value.
+
+priv fn g20_as_u64(v: cicatrix.core.Value, d: u64) -> u64 {
+    match cicatrix.core.Value.as_u64(v) {
+        .Some(n) => n,
+        .None => d,
+    }
+}
+
+priv fn g20_close_rt(move rt: cicatrix.engine.Runtime) needs { std.sys.Fs } {
+    let _ = try { cicatrix.engine.Runtime.close(move rt)? } catch { e => { let _ = e; 0u64 } }
+}
+
+priv fn g20_in_spec() -> cicatrix.core.Spec {
+    cicatrix.core.Spec { name: "g20_in".clone(), version: 1u32, kind: .Input, durability: .Low }
+}
+
+priv fn g20_der_spec() -> cicatrix.core.Spec {
+    cicatrix.core.Spec { name: "g20_q".clone(), version: 1u32, kind: .Derived, durability: .Low }
+}
+
+priv struct G20Q {}
+impl cicatrix.engine.Query for G20Q {
+    fn spec() -> cicatrix.core.Spec { g20_der_spec() }
+    fn compute(db: cicatrix.engine.Db, key: cicatrix.core.Key) -> cicatrix.core.Value fails { cicatrix.core.Error } {
+        let v = cicatrix.engine.Db.get_by(db, cicatrix.core.QueryId { name: "g20_in", version: 1u32 }, key)?
+        cicatrix.core.Value.from_u64(g20_as_u64(v, 0u64) + 1u64)
+    }
+}
+
+priv fn g20_seed(dir: str) -> u64 needs { std.sys.Fs } fails { cicatrix.core.Error } {
+    let rt: cicatrix.engine.Runtime = cicatrix.engine.Runtime.new(cicatrix.engine.Options { dir: dir.clone() })?
+    defer g20_close_rt(move rt)
+    let input: cicatrix.core.QueryId = cicatrix.engine.Runtime.input(mut rt, g20_in_spec())?
+    let _ = cicatrix.engine.Runtime.declare<G20Q>(mut rt)?
+    for i in 0..4u64 {
+        let _ = cicatrix.engine.Runtime.set(mut rt, input, cicatrix.core.Key.from_u64(i), cicatrix.core.Value.from_u64(100u64 + i))?
+        let snap: cicatrix.engine.Snapshot = cicatrix.engine.Runtime.snapshot(rt)?
+        defer cicatrix.engine.Snapshot.close(move snap)
+        let v: cicatrix.core.Value = cicatrix.engine.Snapshot.get<G20Q>(snap, cicatrix.core.Key.from_u64(i))?
+        assert g20_as_u64(v, 0u64) == 101u64 + i
+    }
+    let flushed: u64 = cicatrix.engine.Runtime.flush(mut rt)?
+    let len: u64 = cicatrix.engine.Runtime.len(rt)
+    assert flushed >= 8u64
+    len
+}
+
+priv fn g20_raw_exists(path: str) -> bool needs { std.sys.Fs } fails { cicatrix.core.Error } {
+    let r: Result<bool, std.sys.IoError> = try std.sys.Fs.exists(path)
+    match r {
+        .Ok(v) => v,
+        .Err(_) => fail .Io { why: "g20: exists failed" },
+    }
+}
+
+priv fn g20_raw_read(path: str) -> Vec<u8> needs { std.sys.Fs } fails { cicatrix.core.Error } {
+    let r: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(path)
+    match r {
+        .Ok(v) => v,
+        .Err(_) => fail .Io { why: "g20: read failed" },
+    }
+}
+
+priv fn g20_raw_write(path: str, bytes: Vec<u8>) -> () needs { std.sys.Fs } fails { cicatrix.core.Error } {
+    let r: Result<(), std.sys.IoError> = try std.sys.Fs.write(path, bytes)
+    match r {
+        .Ok(_) => (),
+        .Err(_) => fail .Io { why: "g20: write failed" },
+    }
+}
+
+priv fn g20_raw_remove(path: str) -> () needs { std.sys.Fs } fails { cicatrix.core.Error } {
+    let r: Result<(), std.sys.IoError> = try std.sys.Fs.remove(path)
+    match r {
+        .Ok(_) => (),
+        .Err(_) => fail .Io { why: "g20: remove failed" },
+    }
+}
+
+priv fn g20_raw_mkdir(path: str) -> () needs { std.sys.Fs } fails { cicatrix.core.Error } {
+    let r: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(path)
+    match r {
+        .Ok(_) => (),
+        .Err(_) => fail .Io { why: "g20: mkdir failed" },
+    }
+}
+
+priv fn g20_reopen_len(dir: str) -> u64 needs { std.sys.Fs } fails { cicatrix.core.Error } {
+    let rt: cicatrix.engine.Runtime = cicatrix.engine.Runtime.new(cicatrix.engine.Options { dir: dir.clone() })?
+    defer g20_close_rt(move rt)
+    let _ = cicatrix.engine.Runtime.input(mut rt, g20_in_spec())?
+    let _ = cicatrix.engine.Runtime.declare<G20Q>(mut rt)?
+    let len: u64 = cicatrix.engine.Runtime.len(rt)
+    let snap: cicatrix.engine.Snapshot = cicatrix.engine.Runtime.snapshot(rt)?
+    defer cicatrix.engine.Snapshot.close(move snap)
+    let v: cicatrix.core.Value = cicatrix.engine.Snapshot.get<G20Q>(snap, cicatrix.core.Key.from_u64(2u64))?
+    assert g20_as_u64(v, 0u64) == 103u64
+    len
+}
+
+priv fn g20_entry(
+    name: str,
+    key_seed: str,
+    value_len: u64,
+    durability: cicatrix.core.Durability,
+    seq: u64,
+) -> cicatrix.memo.Entry {
+    let value: Vec<u8> = Vec.with_capacity<u8>(value_len)
+    for i in 0..value_len {
+        value.push(((i * 17u64 + 3u64) & 255u64).to_u8())
+    }
+    let e: cicatrix.memo.Entry = cicatrix.memo.Entry.new(
+        cicatrix.core.QueryId { name: name.clone(), version: 1u32 },
+        cicatrix.core.fingerprint_str(key_seed),
+        value,
+        cicatrix.core.Stamp { epoch: 2u64, seq: seq },
+    )
+    e.durability = durability
+    e.executions = 3u32
+    e.verified_at = cicatrix.core.Stamp { epoch: 3u64, seq: seq + 1u64 }
+    e.dirty = false
+    e
+}
+
+priv fn g20_has(entries: Vec<cicatrix.memo.Entry>, name: str) -> bool {
+    for e in entries {
+        if e.query.name == name { return true }
+    }
+    false
+}
+
+test "gate G20: B6 restore median meets the 150 ms target" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let nans: Vec<u64> = Vec.new<u64>()
+        for i in 0..3u64 {
+            let o: cicatrix.bench.B6Outcome = cicatrix.bench.b6_restore()?
+            assert o.entries == 10_000u64
+            assert o.cold_executions == 9_999u64
+            assert o.warm_executions == 0u64
+            assert o.value_ok
+            nans.push(o.restore_nanos)
+        }
+        nans.sort()
+        assert nans.len() == 3u64
+        assert nans[1u64] <= 150_000_000u64
+    }
+}
+
+test "gate G20: Runtime.new restores a store whose packed index is missing" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("cicatrix-g20-missing")?
+        let dir: str = std.r#test.TempDir.path(tmp)
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let len: u64 = g20_seed(dir)?
+        let idx: str = std.path.join(dir, "index")
+        assert g20_raw_exists(idx)?
+        g20_raw_remove(idx)?
+        assert !g20_raw_exists(idx)?
+        let reopened: u64 = g20_reopen_len(dir)?
+        assert reopened == len
+    }
+}
+
+test "gate G20: a corrupt packed index falls back to the sweep without yielding a value" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("cicatrix-g20-corrupt")?
+        let dir: str = std.r#test.TempDir.path(tmp)
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let len: u64 = g20_seed(dir)?
+        let idx: str = std.path.join(dir, "index")
+        let bytes: Vec<u8> = g20_raw_read(idx)?
+        let mid: u64 = bytes.len() / 2u64
+        bytes[mid] = bytes[mid] ^ 1u8
+        g20_raw_write(idx, bytes)?
+        let reopened: u64 = g20_reopen_len(dir)?
+        assert reopened == len
+        let s: cicatrix.disk.Store = cicatrix.disk.Store.open(cicatrix.disk.Options { dir: dir.clone() })?
+        let loaded: cicatrix.disk.Loaded = cicatrix.disk.Store.load_all(s)?
+        assert loaded.entries.len() == len
+        assert loaded.corrupt == 0u64
+    }
+}
+
+test "gate G20: a stale packed index from a different file count falls back" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("cicatrix-g20-stale")?
+        let dir: str = std.r#test.TempDir.path(tmp)
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let len: u64 = g20_seed(dir)?
+        let extra: cicatrix.memo.Entry = g20_entry("g20_extra", "g20-stale-key", 16u64, .Low, 9u64)
+        let bytes: Vec<u8> = cicatrix.disk.encode_record(extra)
+        let extra_dir: str = std.path.join(std.path.join(dir.clone(), "entries"), "zz")
+        g20_raw_mkdir(extra_dir)?
+        g20_raw_write(std.path.join(extra_dir, "extra.entry"), bytes)?
+        let s1: cicatrix.disk.Store = cicatrix.disk.Store.open(cicatrix.disk.Options { dir: dir.clone() })?
+        assert cicatrix.disk.Store.count(s1) == len + 1u64
+        let loaded: cicatrix.disk.Loaded = cicatrix.disk.Store.load_all(s1)?
+        assert loaded.entries.len() == len + 1u64
+        assert g20_has(loaded.entries, "g20_extra")
+    }
+}
+
+test "gate G20: remove and gc keep the packed index consistent" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("cicatrix-g20-ops")?
+        let dir: str = std.r#test.TempDir.path(tmp)
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let s: cicatrix.disk.Store = cicatrix.disk.Store.open(cicatrix.disk.Options { dir: dir.clone() })?
+        let e1: cicatrix.memo.Entry = g20_entry("g20_a", "g20-k1", 8u64, .Low, 1u64)
+        let e2: cicatrix.memo.Entry = g20_entry("g20_b", "g20-k2", 8u64, .Low, 2u64)
+        let e3: cicatrix.memo.Entry = g20_entry("g20_c", "g20-k3", 8u64, .High, 3u64)
+        cicatrix.disk.Store.put(mut s, e1)?
+        cicatrix.disk.Store.put(mut s, e2)?
+        cicatrix.disk.Store.put(mut s, e3)?
+        cicatrix.disk.Store.rebuild_index(mut s)?
+        let idx: str = std.path.join(dir, "index")
+        assert g20_raw_exists(idx)?
+        let slot_a: cicatrix.core.Slot = cicatrix.memo.Entry.slot(e1)
+        assert cicatrix.disk.Store.remove(mut s, slot_a)?
+        assert !g20_raw_exists(idx)?
+        let after_remove: cicatrix.disk.Loaded = cicatrix.disk.Store.load_all(s)?
+        assert after_remove.entries.len() == 2u64
+        assert !g20_has(after_remove.entries, "g20_a")
+        assert g20_has(after_remove.entries, "g20_b")
+        assert g20_has(after_remove.entries, "g20_c")
+
+        cicatrix.disk.Store.rebuild_index(mut s)?
+        assert g20_raw_exists(idx)?
+        let dry: cicatrix.disk.GcReport = cicatrix.disk.Store.gc(mut s, 1u64, true)?
+        assert dry.dry_run
+        assert dry.removed == 1u64
+        assert g20_raw_exists(idx)?
+
+        let real: cicatrix.disk.GcReport = cicatrix.disk.Store.gc(mut s, 1u64, false)?
+        assert real.removed == 1u64
+        assert !real.dry_run
+        assert !g20_raw_exists(idx)?
+        assert cicatrix.disk.Store.count(s) == 1u64
+        let after_gc: cicatrix.disk.Loaded = cicatrix.disk.Store.load_all(s)?
+        assert after_gc.entries.len() == 1u64
+        assert !g20_has(after_gc.entries, "g20_b")
+        assert g20_has(after_gc.entries, "g20_c")
+    }
+}
+
