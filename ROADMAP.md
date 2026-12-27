@@ -29,6 +29,8 @@ rows:
   - id: R15 status: done  gate: G15 deps: [R13]                   est_agent_days: 1    lane: docs
   - id: R16 status: done  gate: G16 deps: [R13]                   est_agent_days: 2    lane: disk-hardening
   - id: R17 status: done  gate: G17 deps: [R14]                   est_agent_days: 1    lane: timing
+  - id: R18 status: todo  gate: G18 deps: [R17]                   est_agent_days: 2    lane: perf2
+  - id: R19 status: todo  gate: G19 deps: [R17]                   est_agent_days: 2    lane: stress
 ```
 
 Status vocabulary: `todo` → `active` → `gated` (gate green, waiting on review) → `done`; `blocked: <reason>`
@@ -77,6 +79,8 @@ flowchart LR
 | `docs` | `README.md`, `ARCHITECTURE.md`, `docs/guide.md`, `gates/g15.blood`, `evidence/G15.md` | everything | lane packages |
 | `disk-hardening` | `disk/`, `gates/g16.blood`, `evidence/G16.md` | §9 | `engine/` |
 | `timing` | `bench/`, `slo.toml`, `gates/g17.blood`, `evidence/G17.md`, `docs/decisions/` | §12 | other lanes |
+| `perf2` | `engine/`, `memo/`, `bench/`, `slo.toml`, `gates/g18.blood`, `evidence/G18.md`, `docs/decisions/` | everything | `disk/`, `obs/` |
+| `stress` | `gates/g19.blood`, `gates/stress.blood`, `evidence/G19.md` | everything | lane packages |
 
 Cross-lane contract changes go through `docs/decisions/ADR-NNN-*.md` **first**, then one commit touching the
 contract (the skeleton files above), then the lane that consumes it. A row that finds a missing upstream
@@ -358,6 +362,25 @@ pass on the next of the same commit; B1 measured 302–312 ns under load).
 - The gate G17 re-runs B1, B5 and B7 three times and asserts all three stable medians meet `slo.toml`.
 
 Gate G17: `blood test -k 'gate G17' --release` green, and three consecutive `gate G10`/`gate G13` runs pass.
+
+### R18 — perf follow-up: one shard per cell · lane `perf2` · gate G18
+
+Close the ADR-004 residual: the index and the table live in different shards, so one operation grabs
+several shard locks (B5 ~3.1× against 2.5× today; B1 257 ns; B6 218 ms). Co-locate the cell index and
+the entry table by cell hash, measure before/after with the stabilised bench (median of 5), and keep every
+gate green. Targets: B5 ≥ 3.5× median, B1 ≤ 220 ns, B6 ≤ 150 ms. Any threshold moved goes through an ADR.
+
+Gate G18: `blood test -k 'gate G18' --release` re-runs B1, B5, B6 and asserts the new measured medians.
+
+### R19 — concurrency stress and engine fuzzing · lane `stress` · gate G19
+
+Attack the engine from the outside: 20 fibers mixing `Runtime.set`, snapshots, `cancel`, eviction caps and
+restores over a shared seeded DAG, then compare every answer to the naive oracle; random DAGs that contain
+cycles (the engine must report `Error.Cycle`, never hang); random eviction pressure mid-validation; random
+snapshot lifetimes. Record defects precisely in the evidence file (do not edit engine/; report the
+reproducer to the captain).
+
+Gate G19: `blood test -k 'gate G19'` ≥ 12 tests; any failure is reported with a minimal reproducer.
 
 ---
 
