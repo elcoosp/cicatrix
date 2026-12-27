@@ -33,6 +33,18 @@ pub struct Store {
     priv count: u64
     priv manifest_dirty: bool
     priv index_present: bool
+    priv owns_lock: bool
+    priv lock_owner: u64
+    priv lock_epoch: u64
+    priv lock_users: u64
+}
+
+/// Parsed `<dir>/lock` file: the manifest epoch the owner opened at, its process identity and
+/// the number of reentrant Store handles held by that process.
+priv struct LockInfo {
+    epoch: u64
+    owner: u64
+    users: u64
 }
 
 /// A store entry selected for garbage collection: the encoded record's eviction priority and size.
@@ -560,6 +572,163 @@ priv fn try_load_index(s: Store) -> Option<Loaded> needs { std.sys.Fs } {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Store lock: `<dir>/lock` records the owner epoch, process identity and reentrant user count.
+// Creation is atomic (`CreateNew`); a lock whose epoch is older than the manifest epoch is stale
+// and reclaimed. Same-process opens are reentrant; a different owner is contention.
+// ---------------------------------------------------------------------------------------------
+
+priv fn lock_path(root: str) -> str {
+    std.path.join(root, "lock")
+}
+
+priv fn current_owner(root: str) -> u64 needs { std.sys.Fs } {
+    let seed = std.sys.Fs.temp_seed(lock_path(root))
+    let pid: i32 = seed.0
+    if pid < 0 { return 0u64 }
+    pid.to_u64()
+}
+
+priv fn lock_body(epoch: u64, owner: u64, users: u64) -> Vec<u8> {
+    let text: str = std.text.with_capacity(80u64)
+    text.push("cicatrix-lock 1\nepoch ")
+    std.text.push_u64(mut text, epoch)
+    text.push("\nowner ")
+    std.text.push_u64(mut text, owner)
+    text.push("\nusers ")
+    std.text.push_u64(mut text, users)
+    text.push("\n")
+    std.bytes.of_str(text)
+}
+
+priv fn parse_lock(text: str) -> Option<LockInfo> {
+    let lines: Vec<str> = text.lines()
+    if lines.len() < 4u64 { return Option.None }
+    if lines[0u64].trim() != "cicatrix-lock 1" { return Option.None }
+    let eline: str = lines[1u64].trim()
+    let oline: str = lines[2u64].trim()
+    let uline: str = lines[3u64].trim()
+    if !eline.starts_with("epoch ") || !oline.starts_with("owner ") || !uline.starts_with("users ") {
+        return Option.None
+    }
+    let e: Option<u64> = parse_u64_opt(eline[6u64 .. eline.len()].trim())
+    let o: Option<u64> = parse_u64_opt(oline[6u64 .. oline.len()].trim())
+    let u: Option<u64> = parse_u64_opt(uline[6u64 .. uline.len()].trim())
+    match (e, o, u) {
+        (.Some(ev), .Some(ov), .Some(uv)) => Option.Some(LockInfo { epoch: ev, owner: ov, users: uv }),
+        _ => Option.None,
+    }
+}
+
+/// Acquires `<root>/lock` for `epoch` and returns the reentrant user count.
+priv fn acquire_lock(root: str, epoch: u64, owner: u64) -> u64 needs { std.sys.Fs } fails { cicatrix.core.Error } {
+    let path: str = lock_path(root)
+    let attempt: u64 = 0u64
+    while attempt < 8u64 {
+        let opened: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteCreateNew)
+        match opened {
+            .Ok(fd) => {
+                let body: Vec<u8> = lock_body(epoch, owner, 1u64)
+                let wr: Result<(), std.sys.IoError> = try std.sys.Fs.write_all(fd, body.view_of())
+                let cr: Result<(), std.sys.IoError> = try std.sys.Fs.close(move fd)
+                match wr {
+                    .Ok(_) => {},
+                    .Err(e) => fail .Io { why: std.text.show(e) },
+                }
+                match cr {
+                    .Ok(_) => {},
+                    .Err(e) => fail .Io { why: std.text.show(e) },
+                }
+                return 1u64
+            },
+            .Err(e) => {
+                if e.kind != std.sys.IoKind.Exists {
+                    fail .Io { why: std.text.show(e) }
+                }
+            },
+        }
+        let existing: Vec<u8> = fs_read(path)?
+        let text: str = try {
+            std.text.from_utf8(existing)?
+        } catch {
+            std.Malformed { .. } => fail .Io { why: "store is locked" },
+        }
+        match parse_lock(text) {
+            .None => fail .Io { why: "store is locked" },
+            .Some(info) => {
+                if info.epoch < epoch {
+                    fs_remove(path)?
+                    attempt = attempt + 1u64
+                    continue
+                }
+                if info.owner == owner {
+                    let next_users: u64 = info.users + 1u64
+                    let wr: Result<(), std.sys.IoError> = try std.sys.Fs.write_atomic(path, lock_body(epoch, owner, next_users).view_of())
+                    match wr {
+                        .Ok(_) => {},
+                        .Err(e) => fail .Io { why: std.text.show(e) },
+                    }
+                    return next_users
+                }
+                fail .Io { why: "store is locked" }
+            },
+        }
+    }
+    fail .Io { why: "store is locked" }
+}
+
+/// Keeps the owned lock's epoch current after this handle writes a new manifest epoch.
+priv fn sync_lock_epoch(s: Store) -> () needs { std.sys.Fs } fails { cicatrix.core.Error } {
+    if !s.owns_lock { return }
+    let path: str = lock_path(s.dir)
+    if !fs_exists(path)? { return }
+    let existing: Vec<u8> = fs_read(path)?
+    let text: str = try {
+        std.text.from_utf8(existing)?
+    } catch {
+        std.Malformed { .. } => return,
+    }
+    match parse_lock(text) {
+        .Some(info) => {
+            if info.owner == s.lock_owner && info.epoch < s.epoch {
+                let wr: Result<(), std.sys.IoError> = try std.sys.Fs.write_atomic(path, lock_body(s.epoch, info.owner, info.users).view_of())
+                match wr {
+                    .Ok(_) => {},
+                    .Err(e) => fail .Io { why: std.text.show(e) },
+                }
+            }
+        },
+        .None => {},
+    }
+}
+
+priv fn release_lock(s: Store) -> () needs { std.sys.Fs } fails { cicatrix.core.Error } {
+    if !s.owns_lock { return }
+    let path: str = lock_path(s.dir)
+    if !fs_exists(path)? { return }
+    let existing: Vec<u8> = fs_read(path)?
+    let text: str = try {
+        std.text.from_utf8(existing)?
+    } catch {
+        std.Malformed { .. } => return,
+    }
+    match parse_lock(text) {
+        .Some(info) => {
+            if info.owner != s.lock_owner { return }
+            if info.users > 1u64 {
+                let wr: Result<(), std.sys.IoError> = try std.sys.Fs.write_atomic(path, lock_body(info.epoch, info.owner, info.users - 1u64).view_of())
+                match wr {
+                    .Ok(_) => {},
+                    .Err(e) => fail .Io { why: std.text.show(e) },
+                }
+                return
+            }
+            fs_remove(path)?
+        },
+        .None => {},
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
 // Store.
 // ---------------------------------------------------------------------------------------------
 
@@ -575,9 +744,51 @@ pub fn cicatrix.disk.Store.open(options: Options) -> Store needs { std.sys.Fs } 
     } else {
         write_manifest(root, 0u64)?
     }
+    let owner: u64 = current_owner(root)
+    let users: u64 = acquire_lock(root, epoch, owner)?
     let count: u64 = count_entry_files(root)?
     let idx: bool = fs_exists(index_path(root))?
-    Store { dir: root, epoch: epoch, count: count, manifest_dirty: false, index_present: idx }
+    Store {
+        dir: root,
+        epoch: epoch,
+        count: count,
+        manifest_dirty: false,
+        index_present: idx,
+        owns_lock: true,
+        lock_owner: owner,
+        lock_epoch: epoch,
+        lock_users: users,
+    }
+}
+
+/// Opens an existing store without taking the lock, for read-only inspection by the CLI.
+pub fn cicatrix.disk.Store.open_read_only(options: Options) -> Store needs { std.sys.Fs } fails { cicatrix.core.Error } {
+    if options.dir.is_empty() { fail .Io { why: "store: empty directory" } }
+    let root: str = options.dir.clone()
+    if !fs_exists(manifest_path(root))? { fail .Io { why: "store: no manifest" } }
+    let epoch: u64 = read_manifest(manifest_path(root))?
+    let count: u64 = count_entry_files(root)?
+    let idx: bool = fs_exists(index_path(root))?
+    Store {
+        dir: root,
+        epoch: epoch,
+        count: count,
+        manifest_dirty: false,
+        index_present: idx,
+        owns_lock: false,
+        lock_owner: 0u64,
+        lock_epoch: 0u64,
+        lock_users: 0u64,
+    }
+}
+
+pub fn cicatrix.disk.Store.open_owner(options: Options) -> u64 needs { std.sys.Fs } fails { cicatrix.core.Error } {
+    current_owner(options.dir)
+}
+
+/// Releases this handle's lock (removing `<dir>/lock` when no same-process handle remains).
+pub fn cicatrix.disk.Store.close(move s: Store) needs { std.sys.Fs } fails { cicatrix.core.Error } {
+    release_lock(s)?
 }
 
 pub fn cicatrix.disk.Store.dir(s: Store) -> str { s.dir.clone() }
@@ -609,6 +820,8 @@ pub fn cicatrix.disk.Store.put(mut s: Store, e: cicatrix.memo.Entry) -> () needs
     if s.manifest_dirty {
         write_manifest(s.dir, s.epoch)?
         s.manifest_dirty = false
+        s.lock_epoch = s.epoch
+        sync_lock_epoch(s)?
     }
 }
 

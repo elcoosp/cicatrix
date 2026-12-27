@@ -173,6 +173,7 @@ Budgets derived from measurement are recorded as ADRs in [docs/decisions/](docs/
 - [ADR-003-b6-restore-budget.md](docs/decisions/ADR-003-b6-restore-budget.md) — B6 restore budget raised to 300 ms.
 - [ADR-004-b5-parallel-budget.md](docs/decisions/ADR-004-b5-parallel-budget.md) — B5 parallel budget set at 2.5×.
 - [ADR-005-b1-hit-budget.md](docs/decisions/ADR-005-b1-hit-budget.md) — B1 warm-hit budget set at 400 ns.
+- [ADR-006-store-lock.md](docs/decisions/ADR-006-store-lock.md) — `<dir>/lock` store ownership with stale reclaim.
 
 ## Status
 

@@ -1,0 +1,286 @@
+namespace cicatrix.gates
+
+// Gate G22 — R22: the cross-process store lock. `Store.open` creates `<dir>/lock` atomically with
+// the owner epoch, `Store.close`/`Runtime.close` release it, a foreign live owner is contention,
+// a lock whose epoch is older than the manifest is reclaimed, and read-only CLI paths ignore it.
+
+priv fn g22_entry(name: str, key_seed: str, value_len: u64) -> cicatrix.memo.Entry {
+    let value: Vec<u8> = Vec.with_capacity<u8>(value_len)
+    for i in 0..value_len {
+        value.push(((i * 13u64 + 5u64) & 255u64).to_u8())
+    }
+    let e: cicatrix.memo.Entry = cicatrix.memo.Entry.new(
+        cicatrix.core.QueryId { name: name.clone(), version: 1u32 },
+        cicatrix.core.fingerprint_str(key_seed),
+        value,
+        cicatrix.core.Stamp { epoch: 2u64, seq: 1u64 },
+    )
+    e.durability = .High
+    e.executions = 2u32
+    e.verified_at = cicatrix.core.Stamp { epoch: 2u64, seq: 2u64 }
+    e.dirty = false
+    e.deps.push(cicatrix.core.Dep {
+        query: cicatrix.core.QueryId { name: "g22_source".clone(), version: 1u32 },
+        key: cicatrix.core.fingerprint_str("g22-src"),
+        changed_at: cicatrix.core.Stamp { epoch: 1u64, seq: 1u64 },
+    })
+    e
+}
+
+priv fn g22_read(path: str) -> str needs { std.sys.Fs } fails { cicatrix.core.Error } {
+    let r: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(path)
+    match r {
+        .Ok(bytes) => try {
+            std.text.from_utf8(bytes)?
+        } catch {
+            std.Malformed { .. } => fail .Io { why: "g22: lock is not UTF-8" },
+        },
+        .Err(e) => fail .Io { why: std.text.show(e) },
+    }
+}
+
+priv fn g22_write(path: str, text: str) -> () needs { std.sys.Fs } fails { cicatrix.core.Error } {
+    let r: Result<(), std.sys.IoError> = try std.sys.Fs.write(path, std.bytes.of_str(text))
+    match r {
+        .Ok(_) => (),
+        .Err(e) => fail .Io { why: std.text.show(e) },
+    }
+}
+
+priv fn g22_exists(path: str) -> bool needs { std.sys.Fs } fails { cicatrix.core.Error } {
+    let r: Result<bool, std.sys.IoError> = try std.sys.Fs.exists(path)
+    match r {
+        .Ok(v) => v,
+        .Err(e) => fail .Io { why: std.text.show(e) },
+    }
+}
+
+priv fn g22_field(text: str, prefix: str) -> Option<u64> {
+    for line in text.lines() {
+        let t: str = line.trim()
+        if t.starts_with(prefix) {
+            let raw: str = t[prefix.len() .. t.len()].trim()
+            let out: Option<u64> = try {
+                Option.Some(std.num.parse_u64(raw)?)
+            } catch {
+                std.Malformed { .. } | std.Overflow { .. } => Option.None,
+            }
+            return out
+        }
+    }
+    Option.None
+}
+
+priv fn g22_foreign_lock(epoch: u64, owner: u64) -> str {
+    "cicatrix-lock 1\nepoch ${epoch}\nowner ${owner}\nusers 1\n"
+}
+
+priv fn g22_open_is_locked(dir: str) -> bool needs { std.sys.Fs } {
+    let r: Result<cicatrix.disk.Store, cicatrix.core.Error> = try {
+        Result.Ok(cicatrix.disk.Store.open(cicatrix.disk.Options { dir: dir.clone() })?)
+    } catch {
+        e => Result.Err(e),
+    }
+    match r {
+        .Ok(_) => false,
+        .Err(e) => match e {
+            .Io { why } => why.contains("locked"),
+            _ => false,
+        },
+    }
+}
+
+test "gate G22: Store.open creates <dir>/lock with the owner epoch and close removes it" {
+    provide { std.sys.MemFs } {
+        let dir: str = "/g22-basic"
+        let s: cicatrix.disk.Store = cicatrix.disk.Store.open(cicatrix.disk.Options { dir: dir.clone() })?
+        assert g22_exists("${dir}/lock")?
+        let text: str = g22_read("${dir}/lock")?
+        assert text.starts_with("cicatrix-lock 1\n")
+        match g22_field(text, "epoch ") {
+            .Some(v) => assert v == 0u64,
+            .None => assert false,
+        }
+        match g22_field(text, "users ") {
+            .Some(v) => assert v == 1u64,
+            .None => assert false,
+        }
+        assert cicatrix.disk.Store.epoch(s) == 0u64
+        cicatrix.disk.Store.close(move s)?
+        assert !g22_exists("${dir}/lock")?
+    }
+}
+
+test "gate G22: a foreign live lock makes Store.open fail with Io and leaves the lock intact" {
+    provide { std.sys.MemFs } {
+        let dir: str = "/g22-contention"
+        let held: cicatrix.disk.Store = cicatrix.disk.Store.open(cicatrix.disk.Options { dir: dir.clone() })?
+        g22_write("${dir}/lock", g22_foreign_lock(0u64, 99999u64))?
+        assert g22_open_is_locked(dir)
+        let text: str = g22_read("${dir}/lock")?
+        match g22_field(text, "owner ") {
+            .Some(v) => assert v == 99999u64,
+            .None => assert false,
+        }
+        cicatrix.disk.Store.put(mut held, g22_entry("g22_held", "g22-held", 4u64))?
+        assert cicatrix.disk.Store.count(held) == 1u64
+    }
+}
+
+test "gate G22: a lock whose epoch is older than the manifest epoch is reclaimed" {
+    provide { std.sys.MemFs } {
+        let dir: str = "/g22-stale"
+        let s: cicatrix.disk.Store = cicatrix.disk.Store.open(cicatrix.disk.Options { dir: dir.clone() })?
+        cicatrix.disk.Store.set_epoch(mut s, 7u64)
+        cicatrix.disk.Store.put(mut s, g22_entry("g22_stale", "g22-stale", 8u64))?
+        let synced: str = g22_read("${dir}/lock")?
+        match g22_field(synced, "epoch ") {
+            .Some(v) => assert v == 7u64,
+            .None => assert false,
+        }
+        g22_write("${dir}/lock", g22_foreign_lock(6u64, 99999u64))?
+        let reclaimed: cicatrix.disk.Store = cicatrix.disk.Store.open(cicatrix.disk.Options { dir: dir.clone() })?
+        assert cicatrix.disk.Store.epoch(reclaimed) == 7u64
+        let text: str = g22_read("${dir}/lock")?
+        match g22_field(text, "epoch ") {
+            .Some(v) => assert v == 7u64,
+            .None => assert false,
+        }
+        match g22_field(text, "owner ") {
+            .Some(v) => assert v != 99999u64,
+            .None => assert false,
+        }
+        assert cicatrix.disk.Store.count(reclaimed) == 1u64
+    }
+}
+
+test "gate G22: same-process Store.open is reentrant and the last close removes the lock" {
+    provide { std.sys.MemFs } {
+        let dir: str = "/g22-reentrant"
+        let a: cicatrix.disk.Store = cicatrix.disk.Store.open(cicatrix.disk.Options { dir: dir.clone() })?
+        let b: cicatrix.disk.Store = cicatrix.disk.Store.open(cicatrix.disk.Options { dir: dir.clone() })?
+        let text: str = g22_read("${dir}/lock")?
+        match g22_field(text, "users ") {
+            .Some(v) => assert v == 2u64,
+            .None => assert false,
+        }
+        cicatrix.disk.Store.close(move a)?
+        assert g22_exists("${dir}/lock")?
+        let after_one: str = g22_read("${dir}/lock")?
+        match g22_field(after_one, "users ") {
+            .Some(v) => assert v == 1u64,
+            .None => assert false,
+        }
+        cicatrix.disk.Store.close(move b)?
+        assert !g22_exists("${dir}/lock")?
+    }
+}
+
+test "gate G22: close releases the lock and a reopen of the same store works on a real directory" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("cicatrix-g22-reopen")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir: str = std.r#test.TempDir.path(tmp)
+        let s: cicatrix.disk.Store = cicatrix.disk.Store.open(cicatrix.disk.Options { dir: dir.clone() })?
+        assert g22_exists("${dir}/lock")?
+        let text: str = g22_read("${dir}/lock")?
+        let owner_before: u64 = match g22_field(text, "owner ") {
+            .Some(v) => v,
+            .None => 0u64,
+        }
+        assert owner_before > 0u64
+        cicatrix.disk.Store.put(mut s, g22_entry("g22_reopen", "g22-reopen", 16u64))?
+        cicatrix.disk.Store.close(move s)?
+        assert !g22_exists("${dir}/lock")?
+        let again: cicatrix.disk.Store = cicatrix.disk.Store.open(cicatrix.disk.Options { dir: dir.clone() })?
+        assert cicatrix.disk.Store.count(again) == 1u64
+        let loaded: cicatrix.disk.Loaded = cicatrix.disk.Store.load_all(again)?
+        assert loaded.entries.len() == 1u64
+        cicatrix.disk.Store.close(move again)?
+        assert !g22_exists("${dir}/lock")?
+    }
+}
+
+test "gate G22: a second open from a different owner fails while the lock is live" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("cicatrix-g22-foreign")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir: str = std.r#test.TempDir.path(tmp)
+        let s: cicatrix.disk.Store = cicatrix.disk.Store.open(cicatrix.disk.Options { dir: dir.clone() })?
+        let text: str = g22_read("${dir}/lock")?
+        let owner: u64 = match g22_field(text, "owner ") {
+            .Some(v) => v,
+            .None => 0u64,
+        }
+        assert owner > 0u64
+        g22_write("${dir}/lock", g22_foreign_lock(0u64, owner + 1u64))?
+        assert g22_open_is_locked(dir)
+        cicatrix.disk.Store.close(move s)?
+    }
+}
+
+priv fn g22_close_rt(move rt: cicatrix.engine.Runtime) needs { std.sys.Fs } {
+    let _ = try { cicatrix.engine.Runtime.close(move rt)? } catch { e => { let _ = e; 0u64 } }
+}
+
+priv fn g22_runtime_cycle(dir: str) -> (bool, bool) needs { std.sys.Fs } fails { cicatrix.core.Error } {
+    let rt: cicatrix.engine.Runtime = cicatrix.engine.Runtime.new(cicatrix.engine.Options { dir: dir.clone() })?
+    let had: bool = match (try std.sys.Fs.exists("${dir}/lock")) {
+        .Ok(v) => v,
+        .Err(_) => false,
+    }
+    let _ = cicatrix.engine.Runtime.close(move rt)?
+    let gone: bool = match (try std.sys.Fs.exists("${dir}/lock")) {
+        .Ok(v) => !v,
+        .Err(_) => false,
+    }
+    (had, gone)
+}
+
+test "gate G22: Runtime.close releases the store lock" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("cicatrix-g22-runtime")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir: str = std.r#test.TempDir.path(tmp)
+        let first = g22_runtime_cycle(dir)?
+        assert first.0
+        assert first.1
+        let second = g22_runtime_cycle(dir)?
+        assert second.0
+        assert second.1
+    }
+}
+
+test "gate G22: read-only CLI commands work while a runtime holds the lock" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("cicatrix-g22-readonly")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir: str = std.r#test.TempDir.path(tmp)
+
+        let seed: cicatrix.disk.Store = cicatrix.disk.Store.open(cicatrix.disk.Options { dir: dir.clone() })?
+        cicatrix.disk.Store.put(mut seed, g22_entry("g22_q", "g22-key", 12u64))?
+        cicatrix.disk.Store.close(move seed)?
+
+        let rt: cicatrix.engine.Runtime = cicatrix.engine.Runtime.new(cicatrix.engine.Options { dir: dir.clone() })?
+        defer g22_close_rt(move rt)
+        assert g22_exists("${dir}/lock")?
+
+        let inspect_out: cicatrix.cli.Outcome = cicatrix.cli.run(["inspect", dir.clone()])
+        assert inspect_out.exit_code == 0u8
+        assert inspect_out.output.contains("count 1")
+        let list_out: cicatrix.cli.Outcome = cicatrix.cli.run(["list", dir.clone(), "--query", "g22_q"])
+        assert list_out.exit_code == 0u8
+        assert list_out.output.contains("g22_q#1")
+        let verify_out: cicatrix.cli.Outcome = cicatrix.cli.run(["verify", dir.clone()])
+        assert verify_out.exit_code == 0u8
+        assert verify_out.output == "ok 1 corrupt 0 skipped 0\n"
+        let dot_out: cicatrix.cli.Outcome = cicatrix.cli.run(["dot", dir.clone()])
+        assert dot_out.exit_code == 0u8
+        assert dot_out.output.contains("g22_q")
+        let key8: str = cicatrix.obs.hex8(cicatrix.core.fingerprint_str("g22-key"))
+        let explain_out: cicatrix.cli.Outcome = cicatrix.cli.run(["explain", dir.clone(), "g22_q", key8])
+        assert explain_out.exit_code == 0u8
+        assert explain_out.output.contains("g22_q#1")
+
+    }
+}
