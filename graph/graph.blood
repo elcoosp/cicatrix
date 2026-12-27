@@ -35,13 +35,18 @@ pub fn cicatrix.graph.Active.path(a: Active) -> Vec<cicatrix.core.QueryId> {
 
 /// Pushes `slot`; `.Err(Error.Cycle)` carrying the path when it is already active.
 pub fn cicatrix.graph.Active.enter(mut a: Active, slot: cicatrix.core.Slot) -> Result<u64, cicatrix.core.Error> {
-    let _ = slot
+    if cicatrix.graph.Active.contains(a, slot) {
+        let path: Vec<cicatrix.core.QueryId> = cicatrix.graph.Active.path(a)
+        path.push(slot.query.clone())
+        return Result.Err(cicatrix.core.Error.Cycle { path: path })
+    }
+    a.stack.push(slot.clone())
     Result.Ok(a.stack.len())
 }
 
 /// Pops the top of the stack.
 pub fn cicatrix.graph.Active.leave(mut a: Active) {
-    let popped: Option<cicatrix.core.Slot> = try { Option.Some(a.stack.pop()?) } catch { _ => Option.None }
+    let popped: Option<cicatrix.core.Slot> = try { Option.Some(a.stack.pop()?) } catch { std.NotFound => Option.None }
     let _ = popped
 }
 
