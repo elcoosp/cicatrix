@@ -1,8 +1,7 @@
 namespace cicatrix.adapters.clot
 
-/// The three derived query names promised to the CLOT-1 integration contract.
-/// The adapter itself is blocked until clot publishes a consumable migration package; see
-/// `evidence/G27.md`.
+/// The three derived query names of the CLOT-1 integration contract.
+/// The adapter itself ships in clot (`pkg/clot.cicatrix`, clot v0.15.0); see `evidence/G27.md`.
 pub const cicatrix.adapters.clot.QUERY_DIFF: str = "clot.migration.diff"
 pub const cicatrix.adapters.clot.QUERY_FILES: str = "clot.migration.files"
 pub const cicatrix.adapters.clot.QUERY_REPORT: str = "clot.migration.report"
