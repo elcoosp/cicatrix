@@ -1,0 +1,13 @@
+/// `cicatrix.adapters.clot`: reference adapter for consuming cicatrix from clot's migration planner.
+/// Blocked on clot's package capability manifest — see evidence/G27.md and adapters/clot/README.md.
+Package {
+    name: "cicatrix.adapters.clot"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "cicatrix.core" },
+        Dep { name: "cicatrix.engine", caps: [.Fs] },
+        Dep { name: "cicatrix.obs" }
+    ]
+    caps: [.Fs]
+    test_caps: [.Clock, .Env, .Fs, .Scheduler, .Stdio]
+}

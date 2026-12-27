@@ -44,17 +44,40 @@ pub struct Key { pub bytes: Vec<u8> }
 pub struct Value { pub bytes: Vec<u8> }
 
 /// The package failure set: every library failure is one of these variants.
+/// `thrombin.Error` adds stable codes, help text and severity (ARCHITECTURE §13).
+@derive(thrombin.Error)
 pub enum Error {
+    @thrombin.Error(error: "cycle through {path}", code: "CIC-001", help: "break the recursive query by removing the dependency that closes the cycle", severity: "warning")
     Cycle { path: Vec<QueryId> }
+
+    @thrombin.Error(error: "cancelled", code: "CIC-002", help: "recreate the snapshot and retry at the new revision", severity: "info")
     Cancelled
+
+    @thrombin.Error(error: "missing input {query} for key {key}", code: "CIC-003", help: "seed the input with Runtime.set before reading it", severity: "warning")
     MissingInput { query: QueryId, key: Fingerprint }
+
+    @thrombin.Error(error: "unknown query {query}", code: "CIC-004", help: "declare the query before referencing it", severity: "error")
     UnknownQuery { query: QueryId }
+
+    @thrombin.Error(error: "duplicate query {query}", code: "CIC-005", help: "give each query a unique (name, version)", severity: "error")
     DuplicateQuery { query: QueryId }
+
+    @thrombin.Error(error: "bad value for {query}: {why}", code: "CIC-006", help: "write values only to input queries with a codec that can decode them", severity: "error")
     BadValue { query: QueryId, why: str }
+
+    @thrombin.Error(error: "corrupt record at {at}: {why}", code: "CIC-007", help: "run `cicatrix verify` to locate the record, then remove or rewrite it", severity: "critical")
     Corrupt { at: u64, why: str }
+
+    @thrombin.Error(error: "io: {why}", code: "CIC-008", help: "check the store directory permissions and disk space", severity: "error")
     Io { why: str }
+
+    @thrombin.Error(error: "full: cap {cap}", code: "CIC-009", help: "raise max_entries or run `cicatrix gc` to free slots", severity: "warning")
     Full { cap: u64 }
+
+    @thrombin.Error(error: "format {found}, want {want}", code: "CIC-010", help: "upgrade cicatrix to a build that supports this store format", severity: "critical")
     Format { found: u32, want: u32 }
+
+    @thrombin.Error(error: "unimplemented", code: "CIC-011", help: "report this as a bug: a shipped path returned a placeholder error", severity: "error")
     Unimplemented
 }
 
