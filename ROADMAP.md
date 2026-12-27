@@ -36,7 +36,7 @@ rows:
   - id: R22 status: done  gate: G22 deps: [R20]                   est_agent_days: 1.5  lane: lock
   - id: R23 status: done  gate: none  deps: [R21, R22]            est_agent_days: 0.2  lane: skeleton
   - id: R24 status: todo  gate: G24 deps: [R23]                   est_agent_days: 1    lane: timing2
-  - id: R25 status: todo  gate: G25 deps: [R23]                   est_agent_days: 2    lane: fuzz
+  - id: R25 status: gated gate: G25 deps: [R23]                   est_agent_days: 2    lane: fuzz
 ```
 
 Status vocabulary: `todo` → `active` → `gated` (gate green, waiting on review) → `done`; `blocked: <reason>`

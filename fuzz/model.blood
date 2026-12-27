@@ -1,0 +1,279 @@
+namespace cicatrix.fuzz
+
+// The shared fuzz model: one random DAG of inputs and derived nodes (fan-in at most 3) that both
+// the engine and the naive oracle evaluate. The DAG is drawn from the campaign tape so every
+// trial replays and shrinks bit-for-bit.
+
+pub const FZ_OP_SUM: u8 = 1u8
+pub const FZ_OP_XOR: u8 = 2u8
+pub const FZ_OP_MIX: u8 = 3u8
+pub const FZ_OP_SAT: u8 = 4u8
+pub const FZ_VALUE_BOUND: u64 = 1_000_000_000u64
+pub const FZ_DESC_LEN: u64 = 28u64
+
+/// One node of the fuzz DAG. Inputs own their value; derived nodes combine one to three earlier
+/// nodes with `op`.
+@derive(Copy)
+pub struct FzNode {
+    pub is_input: bool
+    pub op: u8
+    pub arity: u8
+    pub p1: u64
+    pub p2: u64
+    pub p3: u64
+}
+
+/// A generated DAG in topological order: every parent id is strictly smaller than its child's.
+pub struct FzDag {
+    pub nodes: Vec<FzNode>
+    pub inputs: Vec<u64>
+}
+
+/// A mismatch between the engine's incremental answer and the naive from-scratch oracle.
+@derive(Copy, Eq, Show)
+pub struct FzMismatch {
+    pub node: u64
+    pub got: u64
+    pub want: u64
+}
+
+/// The query id of the host-owned input values.
+pub fn fz_input_id() -> cicatrix.core.QueryId {
+    cicatrix.core.QueryId { name: "fuzz_input", version: 1u32 }
+}
+
+/// The query id of every derived node (addressed by its `u64` node id key).
+pub fn fz_node_id() -> cicatrix.core.QueryId {
+    cicatrix.core.QueryId { name: "fuzz_node", version: 1u32 }
+}
+
+/// The query id of the immutable per-node descriptors.
+pub fn fz_spec_id() -> cicatrix.core.QueryId {
+    cicatrix.core.QueryId { name: "fuzz_spec", version: 1u32 }
+}
+
+/// The pure operator shared by the derived query and the oracle.
+pub fn fz_apply(op: u8, arity: u8, a: u64, b: u64, c: u64) -> u64 {
+    let bb: u64 = if arity >= 2u8 { b } else { 0u64 }
+    let cc: u64 = if arity >= 3u8 { c } else { 0u64 }
+    let aa: u64 = a % FZ_VALUE_BOUND
+    let bb: u64 = bb % FZ_VALUE_BOUND
+    let cc: u64 = cc % FZ_VALUE_BOUND
+    match op {
+        FZ_OP_SUM => (aa + bb + cc) % FZ_VALUE_BOUND,
+        FZ_OP_XOR => aa ^ bb ^ cc,
+        FZ_OP_MIX => (aa * 31u64 + bb * 17u64 + cc * 13u64 + 5u64) % 1_000_000_007u64,
+        FZ_OP_SAT => ((aa % 5u64) + (bb % 5u64) + (cc % 5u64)) % 5u64,
+        _ => aa,
+    }
+}
+
+/// Draws one DAG of `n` nodes from the tape: node 0 is an input, later nodes are inputs one time
+/// in five and otherwise derived nodes with arity in `1..=min(3, i)` and distinct parents.
+pub fn fz_generate(mut tape: std.Tape, n: u64) -> FzDag {
+    let nodes: Vec<FzNode> = Vec.with_capacity<FzNode>(n)
+    let inputs: Vec<u64> = Vec.new<u64>()
+    for i in 0..n {
+        let is_input: bool = if i == 0u64 { true } else { tape.uint_span(0u64, 4u64) == 0u64 }
+        if is_input {
+            nodes.push(FzNode { is_input: true, op: 0u8, arity: 0u8, p1: 0u64, p2: 0u64, p3: 0u64 })
+            inputs.push(i)
+        } else {
+            let dmax: u64 = if i < 3u64 { i } else { 3u64 }
+            let arity: u64 = 1u64 + tape.uint_span(0u64, dmax - 1u64)
+            let a: u64 = tape.uint_span(0u64, i - 1u64)
+            let b: u64 = if arity >= 2u64 {
+                let j: u64 = tape.uint_span(0u64, i - 2u64)
+                if j < a { j } else { j + 1u64 }
+            } else {
+                0u64
+            }
+            let c: u64 = if arity >= 3u64 {
+                let lo: u64 = if a < b { a } else { b }
+                let hi: u64 = if a < b { b } else { a }
+                let j: u64 = tape.uint_span(0u64, i - 3u64)
+                if j < lo {
+                    j
+                } else if j < hi - 1u64 {
+                    j + 1u64
+                } else {
+                    j + 2u64
+                }
+            } else {
+                0u64
+            }
+            let op: u8 = (1u64 + tape.uint_span(0u64, 3u64)).to_u8()
+            nodes.push(FzNode { is_input: false, op: op, arity: arity.to_u8(), p1: a, p2: b, p3: c })
+        }
+    }
+    FzDag { nodes: nodes, inputs: inputs }
+}
+
+/// Draws one DAG of `n` nodes with an explicit shape: 0 = deep chain (each node reads the previous
+/// one), 1 = wide fan-out (every node reads the input), 2 = random layered DAG (fan-in up to 3).
+pub fn fz_generate_shaped(mut tape: std.Tape, kind: u64, n: u64) -> FzDag {
+    if kind == 2u64 {
+        return fz_generate(mut tape, n)
+    }
+    let nodes: Vec<FzNode> = Vec.with_capacity<FzNode>(n)
+    let inputs: Vec<u64> = Vec.new<u64>()
+    let base: u64 = tape.uint_span(0u64, 3u64)
+    nodes.push(FzNode { is_input: true, op: 0u8, arity: 0u8, p1: 0u64, p2: 0u64, p3: 0u64 })
+    inputs.push(0u64)
+    for i in 1..n {
+        let op: u8 = (1u64 + ((i + base) % 4u64)).to_u8()
+        let parent: u64 = if kind == 0u64 { i - 1u64 } else { 0u64 }
+        nodes.push(FzNode { is_input: false, op: op, arity: 1u8, p1: parent, p2: 0u64, p3: 0u64 })
+    }
+    FzDag { nodes: nodes, inputs: inputs }
+}
+
+/// The naive from-scratch oracle: evaluates every node in topological order over the input values.
+pub fn fz_oracle(dag: FzDag, input_values: Vec<u64>) -> Vec<u64> {
+    let n: u64 = dag.nodes.len()
+    let values: Vec<u64> = Vec.filled<u64>(n, 0u64)
+    for i in 0..n {
+        let spec: FzNode = dag.nodes[i].clone()
+        if spec.is_input {
+            values[i] = input_values[i]
+        } else {
+            let a: u64 = values[spec.p1]
+            let b: u64 = if spec.arity >= 2u8 { values[spec.p2] } else { 0u64 }
+            let c: u64 = if spec.arity >= 3u8 { values[spec.p3] } else { 0u64 }
+            values[i] = fz_apply(spec.op, spec.arity, a, b, c)
+        }
+    }
+    values
+}
+
+/// Encodes the descriptor of derived node `i`: op, arity, one parent-kind bit per parent, three
+/// `u64` parent ids (28 bytes).
+pub fn fz_encode_desc(dag: FzDag, i: u64) -> Vec<u8> {
+    let spec: FzNode = dag.nodes[i].clone()
+    let out: Vec<u8> = Vec.with_capacity<u8>(FZ_DESC_LEN)
+    out.push(spec.op)
+    out.push(spec.arity)
+    let kinds: u8 = 0u8
+    if spec.arity >= 1u8 && !dag.nodes[spec.p1].is_input { kinds = kinds | 1u8 }
+    if spec.arity >= 2u8 && !dag.nodes[spec.p2].is_input { kinds = kinds | 2u8 }
+    if spec.arity >= 3u8 && !dag.nodes[spec.p3].is_input { kinds = kinds | 4u8 }
+    out.push(kinds)
+    out.push(0u8)
+    let p1b: Vec<u8> = cicatrix.core.encode_u64(spec.p1)
+    let p2b: Vec<u8> = cicatrix.core.encode_u64(spec.p2)
+    let p3b: Vec<u8> = cicatrix.core.encode_u64(spec.p3)
+    out.push_bytes(p1b.view_of())
+    out.push_bytes(p2b.view_of())
+    out.push_bytes(p3b.view_of())
+    out
+}
+
+priv fn fz_read_parent(db: cicatrix.engine.Db, kind_bit: u8, id: u64) -> u64 fails { cicatrix.core.Error } {
+    let qid: cicatrix.core.QueryId = if kind_bit != 0u8 { fz_node_id() } else { fz_input_id() }
+    let v: cicatrix.core.Value = cicatrix.engine.Db.get_by(db, qid, cicatrix.core.Key.from_u64(id))?
+    match cicatrix.core.Value.as_u64(v) {
+        .Some(n) => n,
+        .None => fail .BadValue { query: qid, why: "fuzz parent value is not a u64" },
+    }
+}
+
+priv fn fz_compute(db: cicatrix.engine.Db, key: cicatrix.core.Key) -> cicatrix.core.Value fails { cicatrix.core.Error } {
+    let own: u64 = match cicatrix.core.decode_u64(key.bytes.view_of()) {
+        .Some(v) => v,
+        .None => fail .BadValue { query: fz_node_id(), why: "fuzz node key is not a u64" },
+    }
+    let desc_v: cicatrix.core.Value = cicatrix.engine.Db.get_by(db, fz_spec_id(), cicatrix.core.Key.from_u64(own))?
+    let desc: Vec<u8> = desc_v.bytes.clone()
+    if desc.len() != FZ_DESC_LEN {
+        fail .BadValue { query: fz_node_id(), why: "fuzz descriptor has the wrong length" }
+    }
+    let op: u8 = desc[0u64]
+    let arity: u8 = desc[1u64]
+    let kinds: u8 = desc[2u64]
+    let p1: u64 = cicatrix.core.decode_u64(desc.view_of()[4u64 .. 12u64]) ?? 0u64
+    let p2: u64 = cicatrix.core.decode_u64(desc.view_of()[12u64 .. 20u64]) ?? 0u64
+    let p3: u64 = cicatrix.core.decode_u64(desc.view_of()[20u64 .. 28u64]) ?? 0u64
+    let a: u64 = fz_read_parent(db, kinds & 1u8, p1)?
+    let b: u64 = if arity >= 2u8 { fz_read_parent(db, kinds & 2u8, p2)? } else { 0u64 }
+    let c: u64 = if arity >= 3u8 { fz_read_parent(db, kinds & 4u8, p3)? } else { 0u64 }
+    cicatrix.core.Value.from_u64(fz_apply(op, arity, a, b, c))
+}
+
+/// The single derived query every fuzz DAG node goes through.
+@derive(Copy)
+pub struct FzNodeQuery {}
+
+impl cicatrix.engine.Query for FzNodeQuery {
+    fn spec() -> cicatrix.core.Spec {
+        cicatrix.core.Spec { name: "fuzz_node", version: 1u32, kind: .Derived, durability: .Low }
+    }
+    fn compute(db: cicatrix.engine.Db, key: cicatrix.core.Key) -> cicatrix.core.Value fails { cicatrix.core.Error } {
+        fz_compute(db, key)?
+    }
+}
+
+/// Declares the fuzz queries and the input descriptors. `durability` is high for the invalidation
+/// target so an eviction cap never drops the host inputs or the descriptors.
+pub fn fz_declare(
+    mut rt: cicatrix.engine.Runtime,
+    durability: cicatrix.core.Durability,
+) -> () fails { cicatrix.core.Error } {
+    let _ = cicatrix.engine.Runtime.declare<FzNodeQuery>(mut rt)?
+    let _ = cicatrix.engine.Runtime.input(mut rt, cicatrix.core.Spec { name: "fuzz_input", version: 1u32, kind: .Input, durability: durability })?
+    let _ = cicatrix.engine.Runtime.input(mut rt, cicatrix.core.Spec { name: "fuzz_spec", version: 1u32, kind: .Input, durability: durability })?
+}
+
+/// Installs the descriptor of every derived node into the `fuzz_spec` input.
+pub fn fz_install(mut rt: cicatrix.engine.Runtime, dag: FzDag) -> () fails { cicatrix.core.Error } {
+    for i in 0..dag.nodes.len() {
+        let spec: FzNode = dag.nodes[i].clone()
+        if !spec.is_input {
+            let desc: Vec<u8> = fz_encode_desc(dag, i)
+            let _ = cicatrix.engine.Runtime.set(mut rt, fz_spec_id(), cicatrix.core.Key.from_u64(i), cicatrix.core.Value.new(move desc))?
+        }
+    }
+}
+
+/// Sets the value of every input node from `inputs`.
+pub fn fz_seed(mut rt: cicatrix.engine.Runtime, dag: FzDag, inputs: Vec<u64>) -> () fails { cicatrix.core.Error } {
+    for i in 0..dag.inputs.len() {
+        let id: u64 = dag.inputs[i]
+        let _ = cicatrix.engine.Runtime.set(mut rt, fz_input_id(), cicatrix.core.Key.from_u64(id), cicatrix.core.Value.from_u64(inputs[id]))?
+    }
+}
+
+/// Reads every node from one snapshot and compares it with the naive oracle. The snapshot is
+/// closed on both the success and the failure path.
+pub fn fz_check(
+    rt: cicatrix.engine.Runtime,
+    dag: FzDag,
+    inputs: Vec<u64>,
+) -> Option<FzMismatch> fails { cicatrix.core.Error } {
+    let want: Vec<u64> = fz_oracle(dag, inputs)
+    let snap: cicatrix.engine.Snapshot = cicatrix.engine.Runtime.snapshot(rt)?
+    defer cicatrix.engine.Snapshot.close(move snap)
+    let bad: Option<FzMismatch> = Option.None
+    for i in 0..dag.nodes.len() {
+        let spec: FzNode = dag.nodes[i].clone()
+        let qid: cicatrix.core.QueryId = if spec.is_input { fz_input_id() } else { fz_node_id() }
+        let v: cicatrix.core.Value = cicatrix.engine.Snapshot.get_by(snap, qid, cicatrix.core.Key.from_u64(i))?
+        let got: u64 = match cicatrix.core.Value.as_u64(v) {
+            .Some(n) => n,
+            .None => fail .BadValue { query: qid, why: "fuzz node value is not a u64" },
+        }
+        if got != want[i] && bad is .None {
+            bad = Option.Some(FzMismatch { node: i, got: got, want: want[i] })
+        }
+    }
+    bad
+}
+
+/// Closes a runtime and discards any failure (for `defer` and error paths).
+pub fn fz_close_rt(move rt: cicatrix.engine.Runtime) needs { std.sys.Fs } {
+    let r: Result<u64, cicatrix.core.Error> = try {
+        Result.Ok(cicatrix.engine.Runtime.close(move rt)?)
+    } catch {
+        e => Result.Err(e)
+    }
+    let _ = r
+}

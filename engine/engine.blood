@@ -562,9 +562,9 @@ priv fn finish_flight(mut sh: Shard, h: u64) {
 // Entry lookup inside one table shard.
 // ---------------------------------------------------------------------------------------------
 
-priv fn validation_since(verified_at: cicatrix.core.Stamp, epoch: u64) -> cicatrix.core.Stamp {
+priv fn validation_since(verified_at: cicatrix.core.Stamp, changed_at: cicatrix.core.Stamp, epoch: u64) -> cicatrix.core.Stamp {
     if verified_at == cicatrix.core.STAMP_BASE && epoch > 0u64 {
-        return cicatrix.core.Stamp { epoch: epoch - 1u64, seq: u64.MAX }
+        return changed_at
     }
     verified_at
 }
@@ -610,7 +610,7 @@ priv fn lookup_entry_sh(sh: Shard, slot: cicatrix.core.Slot, now: cicatrix.core.
                 if e.deps.len() == 0u64 {
                     return EntryLookup.Recompute { slot: slot.clone() }
                 }
-                let since: cicatrix.core.Stamp = validation_since(e.verified_at, epoch)
+                let since: cicatrix.core.Stamp = validation_since(e.verified_at, e.changed_at, epoch)
                 return EntryLookup.Suspect { deps: e.deps.clone(), since: since, slot: slot.clone() }
             }
         },
@@ -624,7 +624,7 @@ priv fn lookup_entry_sh(sh: Shard, slot: cicatrix.core.Slot, now: cicatrix.core.
             if e.deps.len() == 0u64 {
                 return EntryLookup.Recompute { slot: slot.clone() }
             }
-            let since: cicatrix.core.Stamp = validation_since(e.verified_at, epoch)
+            let since: cicatrix.core.Stamp = validation_since(e.verified_at, e.changed_at, epoch)
             EntryLookup.Suspect { deps: e.deps.clone(), since: since, slot: slot.clone() }
         },
         .None => EntryLookup.Absent,

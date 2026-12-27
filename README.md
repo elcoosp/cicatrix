@@ -175,6 +175,42 @@ Budgets derived from measurement are recorded as ADRs in [docs/decisions/](docs/
 - [ADR-005-b1-hit-budget.md](docs/decisions/ADR-005-b1-hit-budget.md) — B1 warm-hit budget set at 400 ns.
 - [ADR-006-store-lock.md](docs/decisions/ADR-006-store-lock.md) — `<dir>/lock` store ownership with stale reclaim.
 
+## Fuzzing
+
+`cicatrix.fuzz` drives three real `coag.campaign.Target` campaigns over the engine. coag is pinned from
+GitHub at `v0.1.0` in [fuzz/package.blood](fuzz/package.blood) and [package.lock](package.lock) — never a
+local path.
+
+| Target | What it fuzzes |
+|---|---|
+| `cicatrix.equivalence` | random DAGs (fan-in ≤ 3) and random edits: after every edit the engine's incremental answers equal a naive from-scratch recompute, and early cutoffs never change a value |
+| `cicatrix.invalidation` | random sequences of `Runtime.set`, eviction (`max_entries`), durable close/reopen restore and re-query stay consistent with the oracle |
+| `cicatrix.stress` | graph stress: deep chains and wide fan-out up to a few thousand nodes, plus random layered DAGs |
+
+The CI gate runs a short seeded campaign per target (768 execs total, deterministic):
+
+```sh
+blood test -k 'gate G25'
+```
+
+The gate ratchets each fresh ledger row against the committed reference
+[ledger/cicatrix.jsonl](ledger/cicatrix.jsonl); to run a longer campaign, copy a `g25_run` call from
+[gates/g25.blood](gates/g25.blood) with a new seed / `max_execs` and point `ledger` at a scratch file.
+
+Last results (gate seeds, 4 workers, Blood 0.0.25, macOS arm64):
+
+| Target | Seed | Execs | Edges | Edge buckets | Verdict |
+|---|---|---|---|---|---|
+| `cicatrix.equivalence` | `0x25e0` | 512 | 41 | 7 | Sampled |
+| `cicatrix.invalidation` | `0x25e1` | 128 | 35 | 6 | Sampled |
+| `cicatrix.stress` | `0x25e2` | 128 | 26 | 5 | Sampled |
+
+Findings: the invalidation target found cicatrix issue
+[#19](https://github.com/elcoosp/cicatrix/issues/19) — `Runtime.flush` evicted dirty derived entries before
+writing them, so a re-open could serve the stale persisted record. Fixed in `engine/engine.blood` (a
+restored entry is validated against the revision its value was recorded at, not the previous epoch floor);
+the seed-2035 regression is pinned in `gates/g25.blood`.
+
 ## Status
 
 > [!NOTE]

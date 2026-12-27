@@ -1,0 +1,69 @@
+namespace cicatrix.fuzz
+
+// Coverage features and failure construction shared by the three cicatrix fuzz targets.
+
+/// Records one observed edge: keeps the higher bucket class when the slot repeats.
+pub fn fz_edge(mut out: Vec<coag.corpus.EdgeBucket>, slot: u32, bucket: u8) {
+    let b: u8 = if bucket > 8u8 { 8u8 } else { bucket }
+    for i in 0..out.len() {
+        if out[i].slot == slot {
+            if out[i].bucket < b {
+                out[i].bucket = b
+            }
+            return
+        }
+    }
+    out.push(coag.corpus.EdgeBucket { slot: slot, bucket: b })
+}
+
+/// The libFuzzer-style bucket class for an observed count: 0 stays 0, then 1, 2, 3, 4-7, 8-15,
+/// 16-31, 32-127, 128+.
+pub fn fz_bucket(count: u64) -> u8 {
+    if count == 0u64 {
+        0u8
+    } else if count == 1u64 {
+        1u8
+    } else if count == 2u64 {
+        2u8
+    } else if count == 3u64 {
+        3u8
+    } else if count <= 7u64 {
+        4u8
+    } else if count <= 15u64 {
+        5u8
+    } else if count <= 31u64 {
+        6u8
+    } else if count <= 127u64 {
+        7u8
+    } else {
+        8u8
+    }
+}
+
+/// A target-reported failure with a typed custom kind.
+pub fn fz_fail(op: str, kind: str, detail: str) -> coag.campaign.Coverage {
+    let id: verify.FailureId = verify.FailureId.in_suite("cicatrix.fuzz", op, verify.FailureKind.Custom(kind.clone()))
+    coag.campaign.Coverage.fail(id, detail.clone())
+}
+
+/// A short label for an engine failure, used in the witness detail.
+pub fn fz_error_text(e: cicatrix.core.Error) -> str {
+    match e {
+        cicatrix.core.Error.Cycle { .. } => "Cycle",
+        cicatrix.core.Error.Cancelled => "Cancelled",
+        cicatrix.core.Error.MissingInput { .. } => "MissingInput",
+        cicatrix.core.Error.UnknownQuery { .. } => "UnknownQuery",
+        cicatrix.core.Error.DuplicateQuery { .. } => "DuplicateQuery",
+        cicatrix.core.Error.BadValue { .. } => "BadValue",
+        cicatrix.core.Error.Corrupt { .. } => "Corrupt",
+        cicatrix.core.Error.Io { .. } => "Io",
+        cicatrix.core.Error.Full { .. } => "Full",
+        cicatrix.core.Error.Format { .. } => "Format",
+        cicatrix.core.Error.Unimplemented => "Unimplemented",
+    }
+}
+
+/// An unexpected engine failure: a witness that reports the target op and the failing variant.
+pub fn fz_engine_fail(op: str, e: cicatrix.core.Error) -> coag.campaign.Coverage {
+    fz_fail(op, "engine-error", "engine error: ${fz_error_text(e)}")
+}
