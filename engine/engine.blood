@@ -2151,12 +2151,25 @@ pub fn cicatrix.engine.Runtime.close(move rt: Runtime) -> u64 needs { std.sys.Fs
         e => Result.Err(e)
     }
     let Runtime { world, store, max_entries, defs } = move rt
-    let _ = store
+    let closed: Result<(), cicatrix.core.Error> = try {
+        match store {
+            .Some(st) => {
+                cicatrix.disk.Store.close(move st)?
+                Result.Ok(())
+            },
+            .None => Result.Ok(()),
+        }
+    } catch {
+        e => Result.Err(e),
+    }
     let _ = max_entries
     let _ = defs
     release_world(move world)
     match flushed {
-        .Ok(count) => count,
+        .Ok(count) => match closed {
+            .Ok(_) => count,
+            .Err(e) => fail e,
+        },
         .Err(e) => fail e,
     }
 }

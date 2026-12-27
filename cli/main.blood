@@ -178,7 +178,7 @@ priv fn inspect_cmd(args: [str]) -> Outcome needs { std.sys.Fs } fails { cicatri
     if !store_present(dir)? {
         return ok_out("empty\n")
     }
-    let store: cicatrix.disk.Store = cicatrix.disk.Store.open(cicatrix.disk.Options { dir: dir.clone() })?
+    let store: cicatrix.disk.Store = cicatrix.disk.Store.open_read_only(cicatrix.disk.Options { dir: dir.clone() })?
     let count: u64 = cicatrix.disk.Store.count(store)
     let epoch: u64 = cicatrix.disk.Store.epoch(store)
     let bytes: u64 = store_bytes(dir)?
@@ -223,7 +223,7 @@ priv fn list_cmd(args: [str]) -> Outcome needs { std.sys.Fs } fails { cicatrix.c
     if !store_present(dir)? {
         return runtime_out("list: no store at ${dir}")
     }
-    let store: cicatrix.disk.Store = cicatrix.disk.Store.open(cicatrix.disk.Options { dir: dir.clone() })?
+    let store: cicatrix.disk.Store = cicatrix.disk.Store.open_read_only(cicatrix.disk.Options { dir: dir.clone() })?
     let loaded: cicatrix.disk.Loaded = cicatrix.disk.Store.load_all(store)?
     let entries: Vec<cicatrix.memo.Entry> = sorted_entries(loaded.entries)
     let out: str = ""
@@ -245,7 +245,7 @@ priv fn verify_cmd(args: [str]) -> Outcome needs { std.sys.Fs } fails { cicatrix
     if !store_present(dir)? {
         return runtime_out("verify: no store at ${dir}")
     }
-    let store: cicatrix.disk.Store = cicatrix.disk.Store.open(cicatrix.disk.Options { dir: dir.clone() })?
+    let store: cicatrix.disk.Store = cicatrix.disk.Store.open_read_only(cicatrix.disk.Options { dir: dir.clone() })?
     let report: cicatrix.disk.VerifyReport = cicatrix.disk.Store.verify(store)?
     let out: str = "ok ${report.ok} corrupt ${report.corrupt} skipped ${report.skipped}\n"
     if report.corrupt > 0u64 {
@@ -302,7 +302,7 @@ priv fn explain_cmd(args: [str]) -> Outcome needs { std.sys.Fs } fails { cicatri
     if !store_present(dir)? {
         return runtime_out("explain: no store at ${dir}")
     }
-    let store: cicatrix.disk.Store = cicatrix.disk.Store.open(cicatrix.disk.Options { dir: dir.clone() })?
+    let store: cicatrix.disk.Store = cicatrix.disk.Store.open_read_only(cicatrix.disk.Options { dir: dir.clone() })?
     let loaded: cicatrix.disk.Loaded = cicatrix.disk.Store.load_all(store)?
     let entries: Vec<cicatrix.memo.Entry> = sorted_entries(loaded.entries)
     for e in entries {
@@ -350,7 +350,7 @@ priv fn dot_cmd(args: [str]) -> Outcome needs { std.sys.Fs } fails { cicatrix.co
     if !store_present(dir)? {
         return runtime_out("dot: no store at ${dir}")
     }
-    let store: cicatrix.disk.Store = cicatrix.disk.Store.open(cicatrix.disk.Options { dir: dir.clone() })?
+    let store: cicatrix.disk.Store = cicatrix.disk.Store.open_read_only(cicatrix.disk.Options { dir: dir.clone() })?
     let loaded: cicatrix.disk.Loaded = cicatrix.disk.Store.load_all(store)?
     ok_out("${cicatrix.obs.dot(loaded.entries)}\n")
 }
