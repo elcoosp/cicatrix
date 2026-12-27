@@ -1,0 +1,23 @@
+namespace cicatrix.gates
+
+test "gate G0: the workspace loads and the facade exposes its version" {
+    assert cicatrix.VERSION.len() > 0u64
+    assert cicatrix.FORMAT == 1u32
+}
+
+test "gate G0: core fingerprints are 32 bytes and deterministic" {
+    let a: cicatrix.core.Fingerprint = cicatrix.core.fingerprint_str("hello")
+    let b: cicatrix.core.Fingerprint = cicatrix.core.fingerprint_str("hello")
+    let c: cicatrix.core.Fingerprint = cicatrix.core.fingerprint_str("hell0")
+    assert a == b
+    assert a != c
+    assert a.bytes[0u8] != 0u8 || a.bytes[1u8] != 0u8
+}
+
+test "gate G0: u64 codec round-trips and rejects other lengths" {
+    let enc: Vec<u8> = cicatrix.core.encode_u64(0x0102_0304_0506_0708u64)
+    assert enc.len() == 8u64
+    assert enc[0u8] == 8u8
+    assert cicatrix.core.decode_u64(enc.view_of()) == Option.Some(0x0102_0304_0506_0708u64)
+    assert cicatrix.core.decode_u64(enc.view_of()[0u64 .. 7u64]) == Option.None
+}

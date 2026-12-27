@@ -1,0 +1,52 @@
+namespace cicatrix.disk
+
+/// Store configuration. `dir` is the store root; `max_entries` bounds the sweep (0 = unbounded).
+pub struct Options {
+    pub dir: str
+    pub max_entries: u64 = 0u64
+}
+
+/// What `Store.load_all` found: valid entries (unverified), corrupt and foreign-format records.
+pub struct Loaded {
+    pub entries: Vec<cicatrix.memo.Entry>
+    pub corrupt: u64
+    pub skipped: u64
+    pub epoch: u64
+}
+
+/// What `Store.verify` found.
+pub struct VerifyReport { pub ok: u64, pub corrupt: u64, pub skipped: u64 }
+
+/// What `Store.gc` removed.
+pub struct GcReport { pub removed: u64, pub bytes: u64, pub dry_run: bool }
+
+/// The CIC1 directory store: one checksummed record per memo entry, under `entries/<2 hex>/<digest>.entry`.
+pub struct Store { priv dir: str, priv epoch: u64, priv count: u64 }
+
+pub fn cicatrix.disk.Store.open(opts: Options) -> Store fails { cicatrix.core.Error } { fail .Unimplemented }
+
+pub fn cicatrix.disk.Store.dir(s: Store) -> str { s.dir.clone() }
+
+pub fn cicatrix.disk.Store.epoch(s: Store) -> u64 { s.epoch }
+
+pub fn cicatrix.disk.Store.count(s: Store) -> u64 { s.count }
+
+pub fn cicatrix.disk.Store.put(mut s: Store, e: cicatrix.memo.Entry) -> () fails { cicatrix.core.Error } { fail .Unimplemented }
+
+pub fn cicatrix.disk.Store.get(s: Store, slot: cicatrix.core.Slot) -> Option<cicatrix.memo.Entry> fails { cicatrix.core.Error } { Option.None }
+
+pub fn cicatrix.disk.Store.remove(mut s: Store, slot: cicatrix.core.Slot) -> bool fails { cicatrix.core.Error } { false }
+
+pub fn cicatrix.disk.Store.load_all(s: Store) -> Loaded fails { cicatrix.core.Error } { fail .Unimplemented }
+
+pub fn cicatrix.disk.Store.verify(s: Store) -> VerifyReport fails { cicatrix.core.Error } { fail .Unimplemented }
+
+pub fn cicatrix.disk.Store.gc(mut s: Store, max_entries: u64, dry_run: bool) -> GcReport fails { cicatrix.core.Error } { fail .Unimplemented }
+
+pub fn cicatrix.disk.Store.path_of(s: Store, slot: cicatrix.core.Slot) -> str { "" }
+
+/// The CIC1 record bytes for `e` (magic, header, body, BLAKE3 trailer; ARCHITECTURE §9).
+pub fn cicatrix.disk.encode_record(e: cicatrix.memo.Entry) -> Vec<u8> { Vec.new<u8>() }
+
+/// Parses and checksum-verifies one CIC1 record. `.None` if malformed, truncated, or checksum-mismatched.
+pub fn cicatrix.disk.decode_record(bytes: [u8]) -> Option<cicatrix.memo.Entry> { Option.None }

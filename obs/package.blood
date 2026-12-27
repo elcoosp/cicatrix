@@ -1,0 +1,10 @@
+Package {
+    name: "cicatrix.obs"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "cicatrix.core" },
+        Dep { name: "cicatrix.memo" }
+    ]
+    caps: []
+    test_caps: [.Clock, .Env, .Fs, .Scheduler, .Stdio]
+}

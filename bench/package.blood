@@ -1,0 +1,12 @@
+Package {
+    name: "cicatrix.bench"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "cicatrix.core" },
+        Dep { name: "cicatrix.memo" },
+        Dep { name: "cicatrix.engine", caps: [.Fs] },
+        Dep { name: "cicatrix.disk", caps: [.Fs] }
+    ]
+    caps: [.Fs]
+    test_caps: [.Clock, .Env, .Fs, .Scheduler, .Stdio]
+}

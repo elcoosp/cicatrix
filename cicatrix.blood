@@ -1,0 +1,9 @@
+namespace cicatrix
+
+/// The facade holds no logic: each type and entry point lives in its own package
+/// (`cicatrix.core`, `cicatrix.memo`, `cicatrix.graph`, `cicatrix.engine`, `cicatrix.disk`,
+/// `cicatrix.obs`, `cicatrix.cli`, `cicatrix.bench`).
+pub const cicatrix.VERSION: str = "0.1.0"
+
+/// The durable store format version written into every CIC1 record header.
+pub const cicatrix.FORMAT: u32 = 1u32

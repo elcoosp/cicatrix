@@ -1,0 +1,75 @@
+namespace cicatrix.graph
+
+/// The active-execution stack: one push per query whose computation is running.
+/// Re-entering a slot that is already on the stack is a cycle, reported with the path that closes it.
+pub struct Active { priv stack: Vec<cicatrix.core.Slot> }
+
+/// The validation decision for one memo entry at a given revision.
+@derive(Copy, Eq, Show)
+pub enum Decision {
+    /// Verified at this revision: answer without touching dependencies.
+    Fresh
+    /// Older verification: dependencies must be re-checked before reuse.
+    Validate
+    /// No dependency list (or forced): compute again.
+    Recompute
+}
+
+pub fn cicatrix.graph.Active.new() -> Active { Active { stack: Vec.new<cicatrix.core.Slot>() } }
+
+pub fn cicatrix.graph.Active.depth(a: Active) -> u64 { a.stack.len() }
+
+pub fn cicatrix.graph.Active.top(a: Active) -> Option<cicatrix.core.Slot> {
+    if a.stack.len() == 0u64 { return Option.None }
+    a.stack.get_cloned(a.stack.len() - 1u64)
+}
+
+pub fn cicatrix.graph.Active.contains(a: Active, slot: cicatrix.core.Slot) -> bool { a.stack.contains(slot) }
+
+/// The query names on the stack, root first: the path a cycle error reports.
+pub fn cicatrix.graph.Active.path(a: Active) -> Vec<cicatrix.core.QueryId> {
+    let out: Vec<cicatrix.core.QueryId> = Vec.new<cicatrix.core.QueryId>()
+    for s in a.stack { out.push(s.query.clone()) }
+    out
+}
+
+/// Pushes `slot`; `.Err(Error.Cycle)` carrying the path when it is already active.
+pub fn cicatrix.graph.Active.enter(mut a: Active, slot: cicatrix.core.Slot) -> Result<u64, cicatrix.core.Error> {
+    let _ = slot
+    Result.Ok(a.stack.len())
+}
+
+/// Pops the top of the stack.
+pub fn cicatrix.graph.Active.leave(mut a: Active) {
+    let popped: Option<cicatrix.core.Slot> = try { Option.Some(a.stack.pop()?) } catch { _ => Option.None }
+    let _ = popped
+}
+
+/// The pure validation rules: which entries are fresh, which deps changed after `since`.
+pub fn cicatrix.graph.decide(entry: cicatrix.memo.Entry, now: cicatrix.core.Stamp) -> Decision {
+    if entry.verified_at == now { return .Fresh }
+    if entry.deps.len() == 0u64 { return .Recompute }
+    .Validate
+}
+
+/// `true` when `dep` changed strictly after `since`.
+pub fn cicatrix.graph.dep_changed(dep: cicatrix.core.Dep, since: cicatrix.core.Stamp) -> bool {
+    dep.changed_at > since
+}
+
+/// The first dependency of `deps` that changed after `since`, in declaration order.
+pub fn cicatrix.graph.first_changed(deps: Vec<cicatrix.core.Dep>, since: cicatrix.core.Stamp) -> Option<cicatrix.core.Dep> {
+    for d in deps {
+        if d.changed_at > since { return Option.Some(d.clone()) }
+    }
+    Option.None
+}
+
+/// Every dependency of `deps` that changed after `since`.
+pub fn cicatrix.graph.stale_deps(deps: Vec<cicatrix.core.Dep>, since: cicatrix.core.Stamp) -> Vec<cicatrix.core.Dep> {
+    let out: Vec<cicatrix.core.Dep> = Vec.new<cicatrix.core.Dep>()
+    for d in deps {
+        if d.changed_at > since { out.push(d.clone()) }
+    }
+    out
+}

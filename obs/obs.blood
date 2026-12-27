@@ -1,0 +1,74 @@
+namespace cicatrix.obs
+
+/// One execution event, in revision order. The engine appends; the ring keeps the last `capacity`.
+pub enum Event {
+    WillExecute { query: cicatrix.core.QueryId, key: cicatrix.core.Fingerprint }
+    DidValidate { query: cicatrix.core.QueryId, key: cicatrix.core.Fingerprint, valid: bool, at: cicatrix.core.Stamp }
+    DidExecute { query: cicatrix.core.QueryId, key: cicatrix.core.Fingerprint, changed: bool, nanos: u64, at: cicatrix.core.Stamp }
+    DidCutoff { query: cicatrix.core.QueryId, key: cicatrix.core.Fingerprint, at: cicatrix.core.Stamp }
+    DidCancel { query: cicatrix.core.QueryId, key: cicatrix.core.Fingerprint }
+    Cycle { query: cicatrix.core.QueryId, key: cicatrix.core.Fingerprint }
+    DidEvict { query: cicatrix.core.QueryId, key: cicatrix.core.Fingerprint }
+    Restored { entries: u64, corrupt: u64, skipped: u64 }
+}
+
+/// The running counters of one runtime.
+@derive(Copy, Eq, Show)
+pub struct Stats {
+    pub hits: u64
+    pub misses: u64
+    pub validations: u64
+    pub executions: u64
+    pub cutoffs: u64
+    pub cancels: u64
+    pub evictions: u64
+    pub restored: u64
+    pub invalidations: u64
+    pub cycles: u64
+}
+
+/// Why a trace node has the state it has.
+@derive(Copy, Eq, Show)
+pub enum Reason { Cached, Computed, Cutoff, Invalidated, Input, Missing }
+
+/// One provenance edge of a trace: the dependency and whether it moved after the parent's verification.
+@derive(Eq, Show)
+pub struct TraceDep {
+    pub query: cicatrix.core.QueryId
+    pub key: cicatrix.core.Fingerprint
+    pub changed_at: cicatrix.core.Stamp
+    pub changed_since: bool
+}
+
+/// The explanation of one memo entry: how it got its value, and which dependencies moved.
+pub struct Trace {
+    pub query: cicatrix.core.QueryId
+    pub key: cicatrix.core.Fingerprint
+    pub value_fp: cicatrix.core.Fingerprint
+    pub changed_at: cicatrix.core.Stamp
+    pub verified_at: cicatrix.core.Stamp
+    pub durability: cicatrix.core.Durability
+    pub executions: u32
+    pub reason: Reason
+    pub deps: Vec<TraceDep>
+}
+
+/// The zeroed counter set.
+pub fn cicatrix.obs.Stats.new() -> Stats {
+    Stats {
+        hits: 0u64, misses: 0u64, validations: 0u64, executions: 0u64, cutoffs: 0u64,
+        cancels: 0u64, evictions: 0u64, restored: 0u64, invalidations: 0u64, cycles: 0u64,
+    }
+}
+
+/// One human-readable line per event, prefixed by its kind (`exec`, `validate`, `cutoff`, ...).
+pub fn cicatrix.obs.render_event(e: Event) -> str { "" }
+
+/// The multi-line rendering of a trace: header, reason, then one indented line per dependency.
+pub fn cicatrix.obs.render_trace(t: Trace) -> str { "" }
+
+/// The multi-line rendering of the counters, one `name value` pair per line.
+pub fn cicatrix.obs.render_stats(s: Stats) -> str { "" }
+
+/// The dependency graph in Graphviz DOT, one node per `(query, key)` and one edge per dependency.
+pub fn cicatrix.obs.dot(entries: Vec<cicatrix.memo.Entry>) -> str { "" }

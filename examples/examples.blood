@@ -1,0 +1,7 @@
+namespace cicatrix.examples
+
+/// The worked example of README §Use cases: a miniature compiler pipeline
+/// (source → tokens → names → types → diagnostics) wired as cicatrix queries (ROADMAP R11).
+pub fn cicatrix.examples.compiler_demo() -> u64 {
+    0u64
+}

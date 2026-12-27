@@ -1,0 +1,10 @@
+Package {
+    name: "cicatrix.examples"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "cicatrix.core" },
+        Dep { name: "cicatrix.engine", caps: [.Fs] }
+    ]
+    caps: [.Fs]
+    test_caps: [.Clock, .Env, .Fs, .Scheduler, .Stdio]
+}

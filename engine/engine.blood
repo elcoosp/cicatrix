@@ -1,0 +1,69 @@
+namespace cicatrix.engine
+
+/// Runtime configuration.
+pub struct Options {
+    pub dir: str = ""
+    pub epoch: u64 = 0u64
+    pub max_entries: u64 = 0u64
+    pub event_capacity: u64 = 0u64
+    pub durability: cicatrix.core.Durability = .Low
+}
+
+/// A derived query: its declared identity and the pure function of its dependencies.
+pub trait Query {
+    fn spec() -> cicatrix.core.Spec;
+    fn compute(db: Db, key: cicatrix.core.Key) -> cicatrix.core.Value fails { cicatrix.core.Error };
+}
+
+/// Owns the memo table, the revision, the event ring and (optionally) the durable store.
+pub struct Runtime { priv stub: u64 }
+
+/// An immutable view of the runtime at one revision. Every query call runs against a snapshot.
+pub struct Snapshot { priv stub: u64 }
+
+/// The execution handle passed to `Query.compute`: dependency recording goes through it.
+pub struct Db { priv stub: u64 }
+
+pub fn cicatrix.engine.Runtime.new(opts: Options) -> Runtime fails { cicatrix.core.Error } { fail .Unimplemented }
+
+pub fn cicatrix.engine.Runtime.declare<Q: Query>(mut rt: Runtime) -> cicatrix.core.QueryId fails { cicatrix.core.Error } { fail .Unimplemented }
+
+pub fn cicatrix.engine.Runtime.input(mut rt: Runtime, spec: cicatrix.core.Spec) -> cicatrix.core.QueryId fails { cicatrix.core.Error } { fail .Unimplemented }
+
+pub fn cicatrix.engine.Runtime.set(mut rt: Runtime, id: cicatrix.core.QueryId, key: cicatrix.core.Key, value: cicatrix.core.Value) -> cicatrix.core.Stamp fails { cicatrix.core.Error } { fail .Unimplemented }
+
+pub fn cicatrix.engine.Runtime.snapshot(rt: Runtime) -> Snapshot fails { cicatrix.core.Error } { fail .Unimplemented }
+
+pub fn cicatrix.engine.Runtime.revision(rt: Runtime) -> cicatrix.core.Stamp { cicatrix.core.STAMP_BASE }
+
+pub fn cicatrix.engine.Runtime.cancel(rt: Runtime) { }
+
+pub fn cicatrix.engine.Runtime.len(rt: Runtime) -> u64 { 0u64 }
+
+pub fn cicatrix.engine.Runtime.find(rt: Runtime, name: str) -> Option<cicatrix.core.QueryId> { Option.None }
+
+pub fn cicatrix.engine.Runtime.stats(rt: Runtime) -> cicatrix.obs.Stats { cicatrix.obs.Stats.new() }
+
+pub fn cicatrix.engine.Runtime.events(rt: Runtime) -> Vec<cicatrix.obs.Event> { Vec.new<cicatrix.obs.Event>() }
+
+pub fn cicatrix.engine.Runtime.explain(rt: Runtime, id: cicatrix.core.QueryId, key: cicatrix.core.Key) -> cicatrix.obs.Trace fails { cicatrix.core.Error } { fail .Unimplemented }
+
+pub fn cicatrix.engine.Runtime.dot(rt: Runtime) -> str { "" }
+
+pub fn cicatrix.engine.Runtime.flush(mut rt: Runtime) -> u64 fails { cicatrix.core.Error } { 0u64 }
+
+pub fn cicatrix.engine.Runtime.close(move rt: Runtime) -> u64 fails { cicatrix.core.Error } { 0u64 }
+
+pub fn cicatrix.engine.Snapshot.get<Q: Query>(snap: Snapshot, key: cicatrix.core.Key) -> cicatrix.core.Value fails { cicatrix.core.Error } { fail .Unimplemented }
+
+pub fn cicatrix.engine.Snapshot.get_by(snap: Snapshot, id: cicatrix.core.QueryId, key: cicatrix.core.Key) -> cicatrix.core.Value fails { cicatrix.core.Error } { fail .Unimplemented }
+
+pub fn cicatrix.engine.Snapshot.revision(snap: Snapshot) -> cicatrix.core.Stamp { cicatrix.core.STAMP_BASE }
+
+pub fn cicatrix.engine.Snapshot.is_cancelled(snap: Snapshot) -> bool { false }
+
+pub fn cicatrix.engine.Db.get<Q: Query>(db: Db, key: cicatrix.core.Key) -> cicatrix.core.Value fails { cicatrix.core.Error } { fail .Unimplemented }
+
+pub fn cicatrix.engine.Db.get_by(db: Db, id: cicatrix.core.QueryId, key: cicatrix.core.Key) -> cicatrix.core.Value fails { cicatrix.core.Error } { fail .Unimplemented }
+
+pub fn cicatrix.engine.Db.revision(db: Db) -> cicatrix.core.Stamp { cicatrix.core.STAMP_BASE }

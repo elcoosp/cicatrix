@@ -1,0 +1,14 @@
+namespace cicatrix.bench
+
+/// The name of one benchmark workload: b1_chain, b2_diamond, b3_warm, b4_edit, b5_parallel,
+/// b6_restore, b7_cycle (ARCHITECTURE §12).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Workload { B1Chain, B2Diamond, B3Warm, B4Edit, B5Parallel, B6Restore, B7Cycle }
+
+/// One measured benchmark: the workload, its iteration count, and the wall nanoseconds per run.
+pub struct Measurement { pub workload: Workload, pub iters: u64, pub nanos: u64 }
+
+/// Runs one workload at the default size and returns its measurement.
+pub fn cicatrix.bench.run(w: Workload) -> Measurement {
+    Measurement { workload: w, iters: 0u64, nanos: 0u64 }
+}

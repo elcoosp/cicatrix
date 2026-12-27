@@ -1,0 +1,8 @@
+/// `cicatrix`: the incremental computation engine for Blood — memoized queries, dependency scars,
+/// red-green validation, early cutoff, durable memos, and an explainable execution trace.
+Package {
+    name: "cicatrix"
+    version: "0.1.0"
+    caps: []
+    test_caps: [.Clock, .Env, .Fs, .Scheduler, .Stdio]
+}

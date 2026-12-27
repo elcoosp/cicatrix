@@ -1,0 +1,126 @@
+namespace cicatrix.core
+
+/// A 32-byte BLAKE3 digest: the identity of an encoded key, an encoded value, or a record.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct Fingerprint { pub bytes: [u8; 32] }
+
+/// A total-ordered revision stamp: `epoch` isolates runs, `seq` counts input writes inside a run.
+/// The natural order is the revision order: `a <= b` means `b` is at least as recent as `a`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct Stamp { pub epoch: u64, pub seq: u64 }
+
+/// The durable identity of a query: the declared name and the implementation version.
+@derive(Eq, Ord, Hash, Show)
+pub struct QueryId { pub name: str, pub version: u32 }
+
+/// How costly a memo entry is to recompute: eviction drops `Low` before `Medium` before `High`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Durability { Low, Medium, High }
+
+/// Whether a query is written by the host (`.Input`) or computed from its dependencies (`.Derived`).
+@derive(Copy, Eq, Show)
+pub enum Kind { Input, Derived }
+
+/// One memo slot: a query and the fingerprint of its encoded key.
+@derive(Eq, Hash, Show)
+pub struct Slot { pub query: QueryId, pub key: Fingerprint }
+
+/// One recorded dependency edge: the dependency's slot and the revision at which it last changed.
+@derive(Eq, Hash, Show)
+pub struct Dep { pub query: QueryId, pub key: Fingerprint, pub changed_at: Stamp }
+
+/// The host-declared identity of one query, as passed to `Runtime.declare` / `Runtime.input`.
+pub struct Spec {
+    pub name: str
+    pub version: u32 = 1u32
+    pub kind: Kind = .Derived
+    pub durability: Durability = .Low
+}
+
+/// An encoded query key.
+pub struct Key { pub bytes: Vec<u8> }
+
+/// An encoded query value.
+pub struct Value { pub bytes: Vec<u8> }
+
+/// The package failure set: every library failure is one of these variants.
+pub enum Error {
+    Cycle { path: Vec<QueryId> }
+    Cancelled
+    MissingInput { query: QueryId, key: Fingerprint }
+    UnknownQuery { query: QueryId }
+    DuplicateQuery { query: QueryId }
+    BadValue { query: QueryId, why: str }
+    Corrupt { at: u64, why: str }
+    Io { why: str }
+    Full { cap: u64 }
+    Format { found: u32, want: u32 }
+    Unimplemented
+}
+
+/// The stamp every runtime starts from: `{ epoch: 0, seq: 0 }`.
+pub const cicatrix.core.STAMP_BASE: Stamp = Stamp { epoch: 0u64, seq: 0u64 }
+
+/// BLAKE3 over `bytes`.
+pub fn cicatrix.core.fingerprint(bytes: [u8]) -> Fingerprint {
+    let digest: [u8; 32] = std.hash.blake3(bytes)
+    Fingerprint { bytes: digest }
+}
+
+/// BLAKE3 over the UTF-8 bytes of `s`.
+pub fn cicatrix.core.fingerprint_str(s: str) -> Fingerprint {
+    let b: Vec<u8> = std.bytes.of_str(s)
+    cicatrix.core.fingerprint(b.view_of())
+}
+
+/// The fingerprint that identifies a query key: BLAKE3 over the encoded key bytes.
+pub fn cicatrix.core.Key.fingerprint(k: Key) -> Fingerprint {
+    cicatrix.core.fingerprint(k.bytes.view_of())
+}
+
+pub fn Key.new(move bytes: Vec<u8>) -> Key { Key { bytes: bytes } }
+pub fn Key.from_str(s: str) -> Key { Key { bytes: std.bytes.of_str(s) } }
+pub fn Key.from_u64(v: u64) -> Key { Key { bytes: cicatrix.core.encode_u64(v) } }
+pub fn Key.from_bytes(b: [u8]) -> Key { Key { bytes: b.to_vec() } }
+
+pub fn Value.new(move bytes: Vec<u8>) -> Value { Value { bytes: bytes } }
+pub fn Value.from_str(s: str) -> Value { Value { bytes: std.bytes.of_str(s) } }
+pub fn Value.from_u64(v: u64) -> Value { Value { bytes: cicatrix.core.encode_u64(v) } }
+pub fn Value.as_u64(v: Value) -> Option<u64> { cicatrix.core.decode_u64(v.bytes.view_of()) }
+pub fn Value.as_str(v: Value) -> Option<str> {
+    let out: Option<str> = try {
+        let s: str = std.text.from_utf8(v.bytes.clone())?
+        Option.Some(s)
+    } catch {
+        _ => Option.None
+    }
+    out
+}
+
+/// Little-endian 8-byte encoding of `v`.
+pub fn cicatrix.core.encode_u64(v: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(8u64)
+    out.push((v & 0xffu64).to_u8())
+    out.push(((v >> 8u64) & 0xffu64).to_u8())
+    out.push(((v >> 16u64) & 0xffu64).to_u8())
+    out.push(((v >> 24u64) & 0xffu64).to_u8())
+    out.push(((v >> 32u64) & 0xffu64).to_u8())
+    out.push(((v >> 40u64) & 0xffu64).to_u8())
+    out.push(((v >> 48u64) & 0xffu64).to_u8())
+    out.push(((v >> 56u64) & 0xffu64).to_u8())
+    out
+}
+
+/// Decodes a little-endian 8-byte integer; `.None` on any other length.
+pub fn cicatrix.core.decode_u64(bytes: [u8]) -> Option<u64> {
+    if bytes.len() != 8u64 { return Option.None }
+    let v: u64 = bytes[0u64].to_u64()
+        | (bytes[1u64].to_u64() << 8u64)
+        | (bytes[2u64].to_u64() << 16u64)
+        | (bytes[3u64].to_u64() << 24u64)
+        | (bytes[4u64].to_u64() << 32u64)
+        | (bytes[5u64].to_u64() << 40u64)
+        | (bytes[6u64].to_u64() << 48u64)
+        | (bytes[7u64].to_u64() << 56u64)
+    Option.Some(v)
+}

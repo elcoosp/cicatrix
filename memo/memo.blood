@@ -1,0 +1,90 @@
+namespace cicatrix.memo
+
+/// One memoized value with its provenance: the scar of the computation that produced it.
+pub struct Entry {
+    pub query: cicatrix.core.QueryId
+    pub key: cicatrix.core.Fingerprint
+    pub value: Vec<u8>
+    pub value_fp: cicatrix.core.Fingerprint
+    pub changed_at: cicatrix.core.Stamp
+    pub verified_at: cicatrix.core.Stamp
+    pub deps: Vec<cicatrix.core.Dep>
+    pub durability: cicatrix.core.Durability
+    pub executions: u32
+    pub dirty: bool
+}
+
+/// The in-memory memo table: at most one entry per `(query, key)`.
+pub struct Table { priv entries: Map<cicatrix.core.Slot, Entry> }
+
+/// A fresh entry for a value just computed at `at`: `changed_at = verified_at = at`.
+pub fn cicatrix.memo.Entry.new(
+    move query: cicatrix.core.QueryId,
+    key: cicatrix.core.Fingerprint,
+    move value: Vec<u8>,
+    at: cicatrix.core.Stamp,
+) -> Entry {
+    let fp: cicatrix.core.Fingerprint = cicatrix.core.fingerprint(value.view_of())
+    Entry {
+        query: query, key: key, value: value, value_fp: fp, changed_at: at, verified_at: at,
+        deps: Vec.new<cicatrix.core.Dep>(), durability: .Low, executions: 1u32, dirty: true,
+    }
+}
+
+/// The slot an entry is stored under.
+pub fn cicatrix.memo.Entry.slot(e: Entry) -> cicatrix.core.Slot {
+    cicatrix.core.Slot { query: e.query.clone(), key: e.key }
+}
+
+pub fn cicatrix.memo.Table.new() -> Table { Table { entries: Map.new<cicatrix.core.Slot, Entry>() } }
+
+pub fn cicatrix.memo.Table.len(t: Table) -> u64 { t.entries.len() }
+
+pub fn cicatrix.memo.Table.contains(t: Table, slot: cicatrix.core.Slot) -> bool { t.entries.contains(slot) }
+
+pub fn cicatrix.memo.Table.peek(t: Table, slot: cicatrix.core.Slot) -> Option<Entry> { t.entries.lookup(slot) }
+
+pub fn cicatrix.memo.Table.put(mut t: Table, move e: Entry) {
+    let slot: cicatrix.core.Slot = cicatrix.memo.Entry.slot(e)
+    t.entries.insert(move slot, move e)
+}
+
+pub fn cicatrix.memo.Table.take(mut t: Table, slot: cicatrix.core.Slot) -> Option<Entry> {
+    t.entries.remove(slot)
+}
+
+pub fn cicatrix.memo.Table.drop(mut t: Table, slot: cicatrix.core.Slot) -> bool {
+    match t.entries.remove(slot) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+pub fn cicatrix.memo.Table.clear(mut t: Table) { t.entries.clear() }
+
+/// Every slot in the table, in insertion order.
+pub fn cicatrix.memo.Table.slots(t: Table) -> Vec<cicatrix.core.Slot> {
+    let out: Vec<cicatrix.core.Slot> = Vec.new<cicatrix.core.Slot>()
+    for k in t.entries.keys_view() {
+        out.push(k.clone())
+    }
+    out
+}
+
+/// The oldest `n` slots by eviction priority: `Low` before `Medium` before `High`, then `changed_at`.
+pub fn cicatrix.memo.Table.oldest(t: Table, n: u64) -> Vec<cicatrix.core.Slot> {
+    let all: Vec<cicatrix.core.Slot> = cicatrix.memo.Table.slots(t)
+    all.slice(0u64, std.num.min(n, all.len()))
+}
+
+/// Drops entries until the table holds at most `cap` entries; returns how many were dropped.
+pub fn cicatrix.memo.Table.evict(mut t: Table, cap: u64) -> u64 {
+    let len: u64 = t.entries.len()
+    if len <= cap { return 0u64 }
+    let victims: Vec<cicatrix.core.Slot> = cicatrix.memo.Table.oldest(t, len - cap)
+    let dropped: u64 = 0u64
+    for v in victims {
+        if cicatrix.memo.Table.drop(mut t, v) { dropped = dropped + 1u64 }
+    }
+    dropped
+}

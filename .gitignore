@@ -1,0 +1,6 @@
+.cicatrix/
+out/
+.blood/
+/cicatrix
+ledger.jsonl
+.DS_Store

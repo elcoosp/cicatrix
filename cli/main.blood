@@ -1,0 +1,8 @@
+namespace cicatrix.cli
+
+/// The `cicatrix` command line: inspect, list, verify, gc, explain, dot, version (ARCHITECTURE §11).
+pub fn main() fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host } {
+        std.sys.Stdio.eprintln("cicatrix: not implemented")
+    }
+}
