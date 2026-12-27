@@ -15,55 +15,1270 @@ pub trait Query {
     fn compute(db: Db, key: cicatrix.core.Key) -> cicatrix.core.Value fails { cicatrix.core.Error };
 }
 
+/// One declared query: its spec and (for derived queries) the erased compute function.
+priv struct QueryDef {
+    id: cicatrix.core.QueryId
+    spec: cicatrix.core.Spec
+    compute: Option<(fn(Db, cicatrix.core.Key) -> Result<cicatrix.core.Value, cicatrix.core.Error>)>
+}
+
+/// One fiber's recursion state: the active cycle stack and its per-execution dependency frames.
+priv struct ExecState {
+    active: Vec<cicatrix.core.Slot>
+    frames: Map<u64, Vec<cicatrix.core.Dep>>
+    next_frame: u64
+}
+
+/// One in-flight computation: the slot and the flag waiters block on.
+priv struct Flight {
+    slot: cicatrix.core.Slot
+    flag: std.sync.Shared<std.sync.WaitFlag>
+}
+
+priv fn Flight.take_flag(move f: Flight) -> std.sync.Shared<std.sync.WaitFlag> {
+    f.flag
+}
+
+/// The shared core of one runtime: table, history, declarations, counters, events and flights.
+priv struct Core {
+    table: cicatrix.memo.Table
+    history: Map<cicatrix.core.Slot, Vec<cicatrix.memo.Entry>>
+    specs: Map<cicatrix.core.QueryId, cicatrix.core.Spec>
+    keys: Map<cicatrix.core.Fingerprint, Vec<u8>>
+    revision: cicatrix.core.Stamp
+    epoch: u64
+    stats: cicatrix.obs.Stats
+    events: Vec<cicatrix.obs.Event>
+    event_capacity: u64
+    cancel_floor: Option<cicatrix.core.Stamp>
+    execs: Map<u64, ExecState>
+    next_exec: u64
+    flights: Vec<Flight>
+    cutoffs: Map<cicatrix.core.Slot, cicatrix.core.Stamp>
+    max_entries: u64
+    durability: cicatrix.core.Durability
+}
+
 /// Owns the memo table, the revision, the event ring and (optionally) the durable store.
-pub struct Runtime { priv stub: u64 }
+pub struct Runtime {
+    priv core: std.sync.Shared<std.sync.Mutex<Core>>
+    priv store: Option<cicatrix.disk.Store>
+    priv max_entries: u64
+    priv defs: Vec<QueryDef>
+}
 
 /// An immutable view of the runtime at one revision. Every query call runs against a snapshot.
-pub struct Snapshot { priv stub: u64 }
+pub struct Snapshot {
+    priv core: std.sync.Shared<std.sync.Mutex<Core>>
+    priv at: cicatrix.core.Stamp
+    priv defs: Vec<QueryDef>
+}
+
+/// A shareable, fiber-safe snapshot view pinned at one revision (typed queries only for derived slots).
+pub struct SharedSnapshot {
+    priv core: std.sync.Shared<std.sync.Mutex<Core>>
+    priv at: cicatrix.core.Stamp
+}
 
 /// The execution handle passed to `Query.compute`: dependency recording goes through it.
-pub struct Db { priv stub: u64 }
+pub struct Db {
+    priv core: std.sync.Shared<std.sync.Mutex<Core>>
+    priv at: cicatrix.core.Stamp
+    priv exec: u64
+    priv frame: u64
+    priv defs: Vec<QueryDef>
+}
 
-pub fn cicatrix.engine.Runtime.new(opts: Options) -> Runtime fails { cicatrix.core.Error } { fail .Unimplemented }
+/// The outcome of a successful fetch: the value bytes and the revision the slot last changed at.
+priv struct Fetched {
+    value: Vec<u8>
+    changed_at: cicatrix.core.Stamp
+}
 
-pub fn cicatrix.engine.Runtime.declare<Q: Query>(mut rt: Runtime) -> cicatrix.core.QueryId fails { cicatrix.core.Error } { fail .Unimplemented }
+/// What the locked phase of `fetch` decided to do next.
+priv enum Step {
+    Hit { value: Vec<u8>, changed_at: cicatrix.core.Stamp }
+    Exec
+    Wait { flag: std.sync.Shared<std.sync.WaitFlag> }
+    Suspect { entry: cicatrix.memo.Entry, since: cicatrix.core.Stamp }
+    Cancel
+    Cycle { path: Vec<cicatrix.core.QueryId> }
+    Unknown
+    MissingInput
+}
 
-pub fn cicatrix.engine.Runtime.input(mut rt: Runtime, spec: cicatrix.core.Spec) -> cicatrix.core.QueryId fails { cicatrix.core.Error } { fail .Unimplemented }
+/// The execution prefix extracted under the core lock before `compute` runs unlocked.
+priv struct Prelude {
+    func: (fn(Db, cicatrix.core.Key) -> Result<cicatrix.core.Value, cicatrix.core.Error>)
+    frame: u64
+    durability: cicatrix.core.Durability
+    key: cicatrix.core.Key
+}
 
-pub fn cicatrix.engine.Runtime.set(mut rt: Runtime, id: cicatrix.core.QueryId, key: cicatrix.core.Key, value: cicatrix.core.Value) -> cicatrix.core.Stamp fails { cicatrix.core.Error } { fail .Unimplemented }
+priv fn zero_fp() -> cicatrix.core.Fingerprint {
+    cicatrix.core.fingerprint_str("")
+}
 
-pub fn cicatrix.engine.Runtime.snapshot(rt: Runtime) -> Snapshot fails { cicatrix.core.Error } { fail .Unimplemented }
+priv fn query_id_of<Q: Query>() -> cicatrix.core.QueryId {
+    let spec: cicatrix.core.Spec = Q.spec()
+    cicatrix.core.QueryId { name: spec.name.clone(), version: spec.version }
+}
 
-pub fn cicatrix.engine.Runtime.revision(rt: Runtime) -> cicatrix.core.Stamp { cicatrix.core.STAMP_BASE }
+priv fn find_def(defs: Vec<QueryDef>, id: cicatrix.core.QueryId) -> Option<QueryDef> {
+    for d in defs {
+        if d.id == id { return Option.Some(d.clone()) }
+    }
+    Option.None
+}
 
-pub fn cicatrix.engine.Runtime.cancel(rt: Runtime) { }
+priv fn call_query<Q: Query>(db: Db, key: cicatrix.core.Key) -> Result<cicatrix.core.Value, cicatrix.core.Error> {
+    let out: Result<cicatrix.core.Value, cicatrix.core.Error> = try {
+        Result.Ok(Q.compute(db, key)?)
+    } catch {
+        e => Result.Err(e)
+    }
+    out
+}
 
-pub fn cicatrix.engine.Runtime.len(rt: Runtime) -> u64 { 0u64 }
+priv fn is_cancelled_c(c: Core, at: cicatrix.core.Stamp) -> bool {
+    match c.cancel_floor {
+        .Some(floor) => at <= floor,
+        .None => false,
+    }
+}
 
-pub fn cicatrix.engine.Runtime.find(rt: Runtime, name: str) -> Option<cicatrix.core.QueryId> { Option.None }
+priv fn validation_since(c: Core, e: cicatrix.memo.Entry) -> cicatrix.core.Stamp {
+    if e.verified_at == cicatrix.core.STAMP_BASE && c.epoch > 0u64 {
+        return cicatrix.core.Stamp { epoch: c.epoch - 1u64, seq: u64.MAX }
+    }
+    e.verified_at
+}
 
-pub fn cicatrix.engine.Runtime.stats(rt: Runtime) -> cicatrix.obs.Stats { cicatrix.obs.Stats.new() }
+priv fn push_event(mut c: Core, move e: cicatrix.obs.Event) {
+    if c.event_capacity == 0u64 { return }
+    if c.events.len() >= c.event_capacity {
+        let excess: u64 = c.events.len() - c.event_capacity + 1u64
+        c.events.drop_front(excess)
+    }
+    c.events.push(move e)
+}
 
-pub fn cicatrix.engine.Runtime.events(rt: Runtime) -> Vec<cicatrix.obs.Event> { Vec.new<cicatrix.obs.Event>() }
+priv fn lookup_version(c: Core, slot: cicatrix.core.Slot, at: cicatrix.core.Stamp) -> Option<cicatrix.memo.Entry> {
+    match cicatrix.memo.Table.peek(c.table, slot) {
+        .Some(e) => {
+            if e.changed_at <= at { return Option.Some(e) }
+        },
+        .None => {}
+    }
+    match c.history.lookup(slot) {
+        .Some(hist) => {
+            let best: Option<cicatrix.memo.Entry> = Option.None
+            let best_stamp: cicatrix.core.Stamp = cicatrix.core.STAMP_BASE
+            let have: bool = false
+            for h in hist {
+                if h.changed_at <= at {
+                    if !have || h.changed_at > best_stamp {
+                        best = Option.Some(h.clone())
+                        best_stamp = h.changed_at
+                        have = true
+                    }
+                }
+            }
+            best
+        },
+        .None => Option.None,
+    }
+}
 
-pub fn cicatrix.engine.Runtime.explain(rt: Runtime, id: cicatrix.core.QueryId, key: cicatrix.core.Key) -> cicatrix.obs.Trace fails { cicatrix.core.Error } { fail .Unimplemented }
+priv fn push_history(mut h: Map<cicatrix.core.Slot, Vec<cicatrix.memo.Entry>>, slot: cicatrix.core.Slot, move e: cicatrix.memo.Entry) {
+    let existing: Vec<cicatrix.memo.Entry> = match h.remove(slot.clone()) {
+        .Some(v) => v,
+        .None => Vec.new<cicatrix.memo.Entry>(),
+    }
+    existing.push(move e)
+    h.insert(slot.clone(), move existing)
+}
 
-pub fn cicatrix.engine.Runtime.dot(rt: Runtime) -> str { "" }
+priv fn put_version(mut c: Core, slot: cicatrix.core.Slot, move e: cicatrix.memo.Entry) {
+    match cicatrix.memo.Table.take(mut c.table, slot) {
+        .Some(old) => {
+            if old.changed_at > e.changed_at {
+                push_history(mut c.history, slot, move e)
+                cicatrix.memo.Table.put(mut c.table, move old)
+            } else if old.changed_at < e.changed_at {
+                push_history(mut c.history, slot, move old)
+                cicatrix.memo.Table.put(mut c.table, move e)
+            } else {
+                cicatrix.memo.Table.put(mut c.table, move e)
+            }
+        },
+        .None => cicatrix.memo.Table.put(mut c.table, move e),
+    }
+}
 
-pub fn cicatrix.engine.Runtime.flush(mut rt: Runtime) -> u64 fails { cicatrix.core.Error } { 0u64 }
+priv fn flight_index(v: Vec<Flight>, slot: cicatrix.core.Slot) -> Option<u64> {
+    let i: u64 = 0u64
+    for f in v {
+        if f.slot == slot { return Option.Some(i) }
+        i = i + 1u64
+    }
+    Option.None
+}
 
-pub fn cicatrix.engine.Runtime.close(move rt: Runtime) -> u64 fails { cicatrix.core.Error } { 0u64 }
+priv fn remove_flight(mut c: Core, slot: cicatrix.core.Slot) -> Option<Flight> {
+    match flight_index(c.flights, slot) {
+        .Some(i) => {
+            let lifted: Option<Flight> = try {
+                Option.Some(c.flights.remove(i)?)
+            } catch {
+                std.NotFound => Option.None
+            }
+            lifted
+        },
+        .None => Option.None,
+    }
+}
 
-pub fn cicatrix.engine.Snapshot.get<Q: Query>(snap: Snapshot, key: cicatrix.core.Key) -> cicatrix.core.Value fails { cicatrix.core.Error } { fail .Unimplemented }
+priv fn notify_flight(mut c: Core, slot: cicatrix.core.Slot) {
+    let lifted: Option<Flight> = remove_flight(mut c, slot)
+    let .Some(f) = move lifted else { return }
+    let flag: std.sync.Shared<std.sync.WaitFlag> = Flight.take_flag(move f)
+    std.sync.Shared.with<std.sync.WaitFlag, ()>(flag, |wf: std.sync.WaitFlag| -> () {
+        std.sync.WaitFlag.notify_all(wf)
+    })
+    std.sync.Shared.release(move flag)
+}
 
-pub fn cicatrix.engine.Snapshot.get_by(snap: Snapshot, id: cicatrix.core.QueryId, key: cicatrix.core.Key) -> cicatrix.core.Value fails { cicatrix.core.Error } { fail .Unimplemented }
+priv fn take_flight_or_wait(mut c: Core, slot: cicatrix.core.Slot) -> Step {
+    match flight_index(c.flights, slot) {
+        .Some(i) => {
+            let lifted: Option<Flight> = try {
+                Option.Some(c.flights.remove(i)?)
+            } catch {
+                std.NotFound => Option.None
+            }
+            let .Some(f) = move lifted else { return Step.Exec }
+            let flag: std.sync.Shared<std.sync.WaitFlag> = std.sync.Shared.share(f.flag)
+            c.flights.push(f)
+            Step.Wait { flag: flag }
+        },
+        .None => {
+            let flag: std.sync.Shared<std.sync.WaitFlag> = std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new())
+            c.flights.push(Flight { slot: slot.clone(), flag: flag })
+            Step.Exec
+        },
+    }
+}
 
-pub fn cicatrix.engine.Snapshot.revision(snap: Snapshot) -> cicatrix.core.Stamp { cicatrix.core.STAMP_BASE }
+priv fn drop_core(move c: Core) {
+    std.Vec.drain_with(move c.flights) { move f: Flight =>
+        std.sync.Shared.release(move f.flag)
+    }
+}
 
-pub fn cicatrix.engine.Snapshot.is_cancelled(snap: Snapshot) -> bool { false }
+priv fn release_core(move core: std.sync.Shared<std.sync.Mutex<Core>>) {
+    std.sync.Shared.release_mutex_with(move core) { move c: Core =>
+        drop_core(move c)
+    }
+}
 
-pub fn cicatrix.engine.Db.get<Q: Query>(db: Db, key: cicatrix.core.Key) -> cicatrix.core.Value fails { cicatrix.core.Error } { fail .Unimplemented }
+priv fn cycle_path(st: ExecState, slot: cicatrix.core.Slot) -> Vec<cicatrix.core.QueryId> {
+    let out: Vec<cicatrix.core.QueryId> = Vec.new<cicatrix.core.QueryId>()
+    for s in st.active {
+        out.push(s.query.clone())
+    }
+    out.push(slot.query.clone())
+    out
+}
 
-pub fn cicatrix.engine.Db.get_by(db: Db, id: cicatrix.core.QueryId, key: cicatrix.core.Key) -> cicatrix.core.Value fails { cicatrix.core.Error } { fail .Unimplemented }
+priv fn pop_active_frame(mut c: Core, exec: u64, frame: u64) -> Vec<cicatrix.core.Dep> {
+    let deps: Vec<cicatrix.core.Dep> = Vec.new<cicatrix.core.Dep>()
+    match c.execs.remove(exec) {
+        .Some(st) => {
+            if st.active.len() > 0u64 {
+                st.active.truncate(st.active.len() - 1u64)
+            }
+            match st.frames.remove(frame) {
+                .Some(d) => { deps = d },
+                .None => {}
+            }
+            c.execs.insert(exec, st)
+        },
+        .None => {}
+    }
+    deps
+}
 
-pub fn cicatrix.engine.Db.revision(db: Db) -> cicatrix.core.Stamp { cicatrix.core.STAMP_BASE }
+priv fn checkpoint(core: std.sync.Shared<std.sync.Mutex<Core>>, now: cicatrix.core.Stamp, slot: cicatrix.core.Slot) -> () fails { cicatrix.core.Error } {
+    let cancelled: bool = std.sync.Shared.with_mutex<Core, bool>(core, |mut c: Core| -> bool {
+        if is_cancelled_c(c, now) {
+            c.stats.cancels = c.stats.cancels + 1u64
+            push_event(mut c, .DidCancel { query: slot.query.clone(), key: slot.key })
+            true
+        } else {
+            false
+        }
+    })
+    if cancelled { fail .Cancelled }
+}
+
+priv fn remember_key(core: std.sync.Shared<std.sync.Mutex<Core>>, kfp: cicatrix.core.Fingerprint, bytes: Vec<u8>) {
+    std.sync.Shared.with_mutex<Core, ()>(core, |mut c: Core| -> () {
+        if !c.keys.contains(kfp) {
+            c.keys.insert(kfp, bytes.clone())
+        }
+    })
+}
+
+priv fn alloc_exec(core: std.sync.Shared<std.sync.Mutex<Core>>) -> u64 {
+    std.sync.Shared.with_mutex<Core, u64>(core, |mut c: Core| -> u64 {
+        let id: u64 = c.next_exec
+        c.next_exec = c.next_exec + 1u64
+        c.execs.insert(id, ExecState {
+            active: Vec.new<cicatrix.core.Slot>(),
+            frames: Map.new<u64, Vec<cicatrix.core.Dep>>(),
+            next_frame: 0u64,
+        })
+        id
+    })
+}
+
+priv fn free_exec(core: std.sync.Shared<std.sync.Mutex<Core>>, exec: u64) {
+    std.sync.Shared.with_mutex<Core, ()>(core, |mut c: Core| -> () {
+        let _ = c.execs.remove(exec)
+    })
+}
+
+priv fn record_dep(core: std.sync.Shared<std.sync.Mutex<Core>>, exec: u64, frame: u64, dep: cicatrix.core.Dep) {
+    std.sync.Shared.with_mutex<Core, ()>(core, |mut c: Core| -> () {
+        match c.execs.remove(exec) {
+            .Some(st) => {
+                match st.frames.remove(frame) {
+                    .Some(deps) => {
+                        let dup: bool = false
+                        for d in deps {
+                            if d.query == dep.query && d.key == dep.key { dup = true }
+                        }
+                        if !dup { deps.push(dep.clone()) }
+                        st.frames.insert(frame, deps)
+                    },
+                    .None => {}
+                }
+                c.execs.insert(exec, st)
+            },
+            .None => {}
+        }
+    })
+}
+
+priv fn fetch_slot(
+    core: std.sync.Shared<std.sync.Mutex<Core>>,
+    now: cicatrix.core.Stamp,
+    slot: cicatrix.core.Slot,
+    exec: u64,
+    defs: Vec<QueryDef>,
+) -> Fetched fails { cicatrix.core.Error } {
+    loop {
+        let step: Step = std.sync.Shared.with_mutex<Core, Step>(core, |mut c: Core| -> Step {
+            match c.execs.lookup(exec) {
+                .Some(st) => {
+                    if st.active.contains(slot.clone()) {
+                        let path: Vec<cicatrix.core.QueryId> = cycle_path(st, slot)
+                        c.stats.cycles = c.stats.cycles + 1u64
+                        push_event(mut c, .Cycle { query: slot.query.clone(), key: slot.key })
+                        return Step.Cycle { path: path }
+                    }
+                },
+                .None => {}
+            }
+            if is_cancelled_c(c, now) {
+                c.stats.cancels = c.stats.cancels + 1u64
+                push_event(mut c, .DidCancel { query: slot.query.clone(), key: slot.key })
+                return Step.Cancel
+            }
+            match c.specs.lookup(slot.query.clone()) {
+                .None => Step.Unknown,
+                .Some(spec) => {
+                    match lookup_version(c, slot.clone(), now) {
+                        .None => {
+                            c.stats.misses = c.stats.misses + 1u64
+                            if spec.kind == .Input {
+                                Step.MissingInput
+                            } else {
+                                take_flight_or_wait(mut c, slot.clone())
+                            }
+                        },
+                        .Some(e) => {
+                            if spec.kind == .Input {
+                                c.stats.hits = c.stats.hits + 1u64
+                                Step.Hit { value: e.value.clone(), changed_at: e.changed_at }
+                            } else if e.verified_at >= now {
+                                c.stats.hits = c.stats.hits + 1u64
+                                Step.Hit { value: e.value.clone(), changed_at: e.changed_at }
+                            } else if e.deps.len() == 0u64 {
+                                take_flight_or_wait(mut c, slot.clone())
+                            } else {
+                                let since: cicatrix.core.Stamp = validation_since(c, e)
+                                Step.Suspect { entry: e, since: since }
+                            }
+                        },
+                    }
+                },
+            }
+        });
+        match step {
+            .Hit { value, changed_at } => return Fetched { value: value, changed_at: changed_at },
+            .Cancel => fail .Cancelled,
+            .Cycle { path } => fail .Cycle { path: path },
+            .Unknown => fail .UnknownQuery { query: slot.query.clone() },
+            .MissingInput => fail .MissingInput { query: slot.query.clone(), key: slot.key },
+            .Wait { flag } => {
+                let _ = std.sync.Shared.with<std.sync.WaitFlag, bool>(flag, |wf: std.sync.WaitFlag| -> bool {
+                    std.sync.WaitFlag.wait_timeout(wf, 1_000_000u64)
+                })
+                std.sync.Shared.release(move flag)
+            },
+            .Exec => return execute_slot(core, now, slot, exec, defs)?,
+            .Suspect { entry, since } => {
+                let deps: Vec<cicatrix.core.Dep> = entry.deps.clone()
+                let moved: bool = for d in deps {
+                    if d.changed_at > since { break true }
+                    let dslot: cicatrix.core.Slot = cicatrix.core.Slot { query: d.query.clone(), key: d.key }
+                    let _ = fetch_slot(core, now, dslot, exec, defs)?
+                    checkpoint(core, now, slot)?
+                    let cur: cicatrix.core.Stamp = std.sync.Shared.with_mutex<Core, cicatrix.core.Stamp>(core, |mut c: Core| -> cicatrix.core.Stamp {
+                        match lookup_version(c, dslot.clone(), now) {
+                            .Some(e) => e.changed_at,
+                            .None => cicatrix.core.STAMP_BASE,
+                        }
+                    })
+                    if cur > since { break true }
+                } else { false }
+                if moved {
+                    return execute_slot(core, now, slot, exec, defs)?
+                }
+                let validated: Result<Fetched, cicatrix.core.Error> = std.sync.Shared.with_mutex<Core, Result<Fetched, cicatrix.core.Error>>(core, |mut c: Core| -> Result<Fetched, cicatrix.core.Error> {
+                    if is_cancelled_c(c, now) {
+                        c.stats.cancels = c.stats.cancels + 1u64
+                        push_event(mut c, .DidCancel { query: slot.query.clone(), key: slot.key })
+                        return Result.Err(cicatrix.core.Error.Cancelled)
+                    }
+                    match lookup_version(c, slot.clone(), now) {
+                        .None => Result.Err(cicatrix.core.Error.UnknownQuery { query: slot.query.clone() }),
+                        .Some(cur_e) => {
+                            cur_e.verified_at = now
+                            cur_e.dirty = true
+                            let out: Vec<u8> = cur_e.value.clone()
+                            let changed: cicatrix.core.Stamp = cur_e.changed_at
+                            put_version(mut c, slot.clone(), move cur_e)
+                            c.stats.validations = c.stats.validations + 1u64
+                            push_event(mut c, .DidValidate { query: slot.query.clone(), key: slot.key, valid: true, at: now })
+                            Result.Ok(Fetched { value: out, changed_at: changed })
+                        }
+                    }
+                })
+                match validated {
+                    .Ok(f) => return f,
+                    .Err(e) => fail e,
+                }
+            },
+        }
+    }
+}
+
+priv fn execute_slot(
+    core: std.sync.Shared<std.sync.Mutex<Core>>,
+    now: cicatrix.core.Stamp,
+    slot: cicatrix.core.Slot,
+    exec: u64,
+    defs: Vec<QueryDef>,
+) -> Fetched fails { cicatrix.core.Error } {
+    let found: Option<QueryDef> = find_def(defs, slot.query)
+    let func_opt: Option<(fn(Db, cicatrix.core.Key) -> Result<cicatrix.core.Value, cicatrix.core.Error>)> = match found {
+        .Some(d) => d.compute,
+        .None => Option.None,
+    }
+    execute_func(core, now, slot, exec, func_opt, defs)?
+}
+
+priv fn execute_func(
+    core: std.sync.Shared<std.sync.Mutex<Core>>,
+    now: cicatrix.core.Stamp,
+    slot: cicatrix.core.Slot,
+    exec: u64,
+    func_opt: Option<(fn(Db, cicatrix.core.Key) -> Result<cicatrix.core.Value, cicatrix.core.Error>)>,
+    defs: Vec<QueryDef>,
+) -> Fetched fails { cicatrix.core.Error } {
+    let pre_res: Result<Prelude, cicatrix.core.Error> = std.sync.Shared.with_mutex<Core, Result<Prelude, cicatrix.core.Error>>(core, |mut c: Core| -> Result<Prelude, cicatrix.core.Error> {
+        match c.specs.lookup(slot.query.clone()) {
+            .None => {
+                notify_flight(mut c, slot.clone())
+                return Result.Err(cicatrix.core.Error.UnknownQuery { query: slot.query.clone() })
+            },
+            .Some(spec) => {
+                match func_opt {
+                    .None => {
+                        notify_flight(mut c, slot.clone())
+                        return Result.Err(cicatrix.core.Error.UnknownQuery { query: slot.query.clone() })
+                    },
+                    .Some(func) => {
+                        match c.execs.remove(exec) {
+                            .None => {
+                                notify_flight(mut c, slot.clone())
+                                return Result.Err(cicatrix.core.Error.BadValue { query: slot.query.clone(), why: "no execution state" })
+                            },
+                            .Some(st) => {
+                                if st.active.contains(slot.clone()) {
+                                    let path: Vec<cicatrix.core.QueryId> = cycle_path(st, slot)
+                                    c.execs.insert(exec, st)
+                                    c.stats.cycles = c.stats.cycles + 1u64
+                                    push_event(mut c, .Cycle { query: slot.query.clone(), key: slot.key })
+                                    notify_flight(mut c, slot.clone())
+                                    return Result.Err(cicatrix.core.Error.Cycle { path: path })
+                                }
+                                st.active.push(slot.clone())
+                                let frame: u64 = st.next_frame
+                                st.next_frame = st.next_frame + 1u64
+                                st.frames.insert(frame, Vec.new<cicatrix.core.Dep>())
+                                c.execs.insert(exec, st)
+                                c.stats.executions = c.stats.executions + 1u64
+                                push_event(mut c, .WillExecute { query: slot.query.clone(), key: slot.key })
+                                if is_cancelled_c(c, now) {
+                                    let _ = pop_active_frame(mut c, exec, frame)
+                                    c.stats.cancels = c.stats.cancels + 1u64
+                                    push_event(mut c, .DidCancel { query: slot.query.clone(), key: slot.key })
+                                    notify_flight(mut c, slot.clone())
+                                    return Result.Err(cicatrix.core.Error.Cancelled)
+                                }
+                                match c.keys.lookup(slot.key) {
+                                    .Some(bytes) => Result.Ok(Prelude {
+                                        func: func,
+                                        frame: frame,
+                                        durability: spec.durability,
+                                        key: cicatrix.core.Key.new(bytes),
+                                    }),
+                                    .None => {
+                                        let _ = pop_active_frame(mut c, exec, frame)
+                                        notify_flight(mut c, slot.clone())
+                                        Result.Err(cicatrix.core.Error.BadValue { query: slot.query.clone(), why: "missing key bytes" })
+                                    }
+                                }
+                            },
+                        }
+                    },
+                }
+            },
+        }
+    });
+    let pre: Prelude = match pre_res {
+        .Ok(p) => p,
+        .Err(e) => fail e,
+    };
+    let Prelude { func, frame, durability, key } = pre;
+    let db: Db = Db {
+        core: std.sync.Shared.share(core),
+        at: now,
+        exec: exec,
+        frame: frame,
+        defs: defs.clone(),
+    };
+    let g: (fn(Db, cicatrix.core.Key) -> Result<cicatrix.core.Value, cicatrix.core.Error>) = func
+    let res: Result<cicatrix.core.Value, cicatrix.core.Error> = g(db, key)
+    let nanos: u64 = 0u64
+    let res_owned: Result<cicatrix.core.Value, cicatrix.core.Error> = match move res {
+        .Ok(v) => Result.Ok(v.clone()),
+        .Err(e) => Result.Err(e.clone()),
+    }
+    release_core(move db.core)
+    match res_owned {
+        .Err(e) => {
+            std.sync.Shared.with_mutex<Core, ()>(core, |mut c: Core| -> () {
+                let _ = pop_active_frame(mut c, exec, frame)
+                notify_flight(mut c, slot.clone())
+            })
+            fail e
+        },
+        .Ok(value) => {
+            let fp: cicatrix.core.Fingerprint = cicatrix.core.fingerprint(value.bytes.view_of())
+            let cicatrix.core.Value { bytes: store_bytes } = move value
+            let ret_bytes: Vec<u8> = store_bytes.clone()
+            let fin: Result<cicatrix.core.Stamp, cicatrix.core.Error> = std.sync.Shared.with_mutex<Core, Result<cicatrix.core.Stamp, cicatrix.core.Error>>(core, |mut c: Core| -> Result<cicatrix.core.Stamp, cicatrix.core.Error> {
+                let deps: Vec<cicatrix.core.Dep> = pop_active_frame(mut c, exec, frame)
+                if is_cancelled_c(c, now) {
+                    c.stats.cancels = c.stats.cancels + 1u64
+                    push_event(mut c, .DidCancel { query: slot.query.clone(), key: slot.key })
+                    notify_flight(mut c, slot.clone())
+                    return Result.Err(cicatrix.core.Error.Cancelled)
+                }
+                let changed: cicatrix.core.Stamp = match lookup_version(c, slot.clone(), now) {
+                    .Some(old) if old.value_fp == fp => {
+                        old.value = store_bytes
+                        old.deps = deps
+                        old.verified_at = now
+                        old.executions = old.executions + 1u32
+                        old.dirty = true
+                        let ca: cicatrix.core.Stamp = old.changed_at
+                        put_version(mut c, slot.clone(), move old)
+                        c.stats.cutoffs = c.stats.cutoffs + 1u64
+                        c.cutoffs.insert(slot.clone(), now)
+                        push_event(mut c, .DidCutoff { query: slot.query.clone(), key: slot.key, at: now })
+                        ca
+                    },
+                    _ => {
+                        let e: cicatrix.memo.Entry = cicatrix.memo.Entry.new(slot.query.clone(), slot.key, store_bytes, now)
+                        e.deps = deps
+                        e.durability = durability
+                        put_version(mut c, slot, move e)
+                        let _ = c.cutoffs.remove(slot.clone())
+                        c.stats.invalidations = c.stats.invalidations + 1u64
+                        push_event(mut c, .DidExecute { query: slot.query.clone(), key: slot.key, changed: true, nanos: nanos, at: now })
+                        now
+                    },
+                }
+                notify_flight(mut c, slot.clone())
+                Result.Ok(changed)
+            });
+            match fin {
+                .Ok(changed) => Fetched { value: ret_bytes, changed_at: changed },
+                .Err(e) => fail e,
+            }
+        },
+    }
+}
+
+priv fn fetch_typed<Q: Query>(
+    core: std.sync.Shared<std.sync.Mutex<Core>>,
+    now: cicatrix.core.Stamp,
+    slot: cicatrix.core.Slot,
+    exec: u64,
+) -> Fetched fails { cicatrix.core.Error } {
+    loop {
+        let step: Step = std.sync.Shared.with_mutex<Core, Step>(core, |mut c: Core| -> Step {
+            match c.execs.lookup(exec) {
+                .Some(st) => {
+                    if st.active.contains(slot.clone()) {
+                        let path: Vec<cicatrix.core.QueryId> = cycle_path(st, slot)
+                        c.stats.cycles = c.stats.cycles + 1u64
+                        push_event(mut c, .Cycle { query: slot.query.clone(), key: slot.key })
+                        return Step.Cycle { path: path }
+                    }
+                },
+                .None => {}
+            }
+            if is_cancelled_c(c, now) {
+                c.stats.cancels = c.stats.cancels + 1u64
+                push_event(mut c, .DidCancel { query: slot.query.clone(), key: slot.key })
+                return Step.Cancel
+            }
+            match c.specs.lookup(slot.query.clone()) {
+                .None => Step.Unknown,
+                .Some(spec) => {
+                    match lookup_version(c, slot.clone(), now) {
+                        .None => {
+                            c.stats.misses = c.stats.misses + 1u64
+                            if spec.kind == .Input {
+                                Step.MissingInput
+                            } else {
+                                take_flight_or_wait(mut c, slot.clone())
+                            }
+                        },
+                        .Some(e) => {
+                            if spec.kind == .Input || e.verified_at >= now {
+                                c.stats.hits = c.stats.hits + 1u64
+                                Step.Hit { value: e.value.clone(), changed_at: e.changed_at }
+                            } else {
+                                take_flight_or_wait(mut c, slot.clone())
+                            }
+                        },
+                    }
+                },
+            }
+        });
+        match step {
+            .Hit { value, changed_at } => return Fetched { value: value, changed_at: changed_at },
+            .Cancel => fail .Cancelled,
+            .Cycle { path } => fail .Cycle { path: path },
+            .Unknown => fail .UnknownQuery { query: slot.query.clone() },
+            .MissingInput => fail .MissingInput { query: slot.query.clone(), key: slot.key },
+            .Wait { flag } => {
+                let _ = std.sync.Shared.with<std.sync.WaitFlag, bool>(flag, |wf: std.sync.WaitFlag| -> bool {
+                    std.sync.WaitFlag.wait_timeout(wf, 1_000_000u64)
+                })
+                std.sync.Shared.release(move flag)
+            },
+            .Exec => {
+                let func: (fn(Db, cicatrix.core.Key) -> Result<cicatrix.core.Value, cicatrix.core.Error>) = { db: Db, key: cicatrix.core.Key => call_query<Q>(db, key) }
+                return execute_func(core, now, slot, exec, Option.Some(func), Vec.new<QueryDef>())?
+            },
+            .Suspect { entry, since } => {
+                let _ = entry
+                let _ = since
+                let func: (fn(Db, cicatrix.core.Key) -> Result<cicatrix.core.Value, cicatrix.core.Error>) = { db: Db, key: cicatrix.core.Key => call_query<Q>(db, key) }
+                return execute_func(core, now, slot, exec, Option.Some(func), Vec.new<QueryDef>())?
+            },
+        }
+    }
+}
+
+priv fn fetch_shared_input(
+    core: std.sync.Shared<std.sync.Mutex<Core>>,
+    now: cicatrix.core.Stamp,
+    slot: cicatrix.core.Slot,
+    exec: u64,
+) -> Fetched fails { cicatrix.core.Error } {
+    let step: Step = std.sync.Shared.with_mutex<Core, Step>(core, |mut c: Core| -> Step {
+        match c.execs.lookup(exec) {
+            .Some(st) => {
+                if st.active.contains(slot.clone()) {
+                    let path: Vec<cicatrix.core.QueryId> = cycle_path(st, slot)
+                    c.stats.cycles = c.stats.cycles + 1u64
+                    push_event(mut c, .Cycle { query: slot.query.clone(), key: slot.key })
+                    return Step.Cycle { path: path }
+                }
+            },
+            .None => {}
+        }
+        if is_cancelled_c(c, now) {
+            c.stats.cancels = c.stats.cancels + 1u64
+            push_event(mut c, .DidCancel { query: slot.query.clone(), key: slot.key })
+            return Step.Cancel
+        }
+        match c.specs.lookup(slot.query.clone()) {
+            .None => Step.Unknown,
+            .Some(spec) => {
+                if spec.kind != .Input {
+                    match lookup_version(c, slot.clone(), now) {
+                        .Some(e) => {
+                            if e.verified_at >= now {
+                                c.stats.hits = c.stats.hits + 1u64
+                                Step.Hit { value: e.value.clone(), changed_at: e.changed_at }
+                            } else {
+                                Step.Unknown
+                            }
+                        },
+                        .None => Step.Unknown,
+                    }
+                } else {
+                    match lookup_version(c, slot.clone(), now) {
+                        .None => {
+                            c.stats.misses = c.stats.misses + 1u64
+                            Step.MissingInput
+                        },
+                        .Some(e) => {
+                            c.stats.hits = c.stats.hits + 1u64
+                            Step.Hit { value: e.value.clone(), changed_at: e.changed_at }
+                        },
+                    }
+                }
+            },
+        }
+    });
+    match step {
+        .Hit { value, changed_at } => Fetched { value: value, changed_at: changed_at },
+        .Cancel => fail .Cancelled,
+        .Cycle { path } => fail .Cycle { path: path },
+        .Unknown => fail .BadValue { query: slot.query.clone(), why: "derived slot needs typed get" },
+        .MissingInput => fail .MissingInput { query: slot.query.clone(), key: slot.key },
+        .Wait { flag } => {
+            std.sync.Shared.release(move flag)
+            fail .BadValue { query: slot.query.clone(), why: "derived slot needs typed get" }
+        },
+        .Exec => fail .BadValue { query: slot.query.clone(), why: "derived slot needs typed get" },
+        .Suspect { entry, since } => {
+            let _ = entry
+            let _ = since
+            fail .BadValue { query: slot.query.clone(), why: "derived slot needs typed get" }
+        },
+    }
+}
+
+pub fn cicatrix.engine.Runtime.new(options: Options) -> Runtime fails { cicatrix.core.Error } {
+    let epoch: u64 = options.epoch
+    let loaded_entries: Vec<cicatrix.memo.Entry> = Vec.new<cicatrix.memo.Entry>()
+    let loaded_entries_count: u64 = 0u64
+    let loaded_corrupt: u64 = 0u64
+    let loaded_skipped: u64 = 0u64
+    let keybacks: Vec<(cicatrix.core.Fingerprint, Vec<u8>)> = Vec.new<(cicatrix.core.Fingerprint, Vec<u8>)>()
+    let store_opt: Option<cicatrix.disk.Store> = Option.None
+    if options.dir.len() > 0u64 {
+        let sopts: cicatrix.disk.Options = cicatrix.disk.Options { dir: options.dir.clone(), max_entries: options.max_entries }
+        let store: cicatrix.disk.Store = cicatrix.disk.Store.open(sopts)?
+        if epoch == 0u64 {
+            epoch = cicatrix.disk.Store.epoch(store) + 1u64
+        }
+        let loaded: cicatrix.disk.Loaded = cicatrix.disk.Store.load_all(store)?
+        loaded_entries_count = loaded.entries.len()
+        loaded_corrupt = loaded.corrupt
+        loaded_skipped = loaded.skipped
+        for e in loaded.entries {
+            let ent: cicatrix.memo.Entry = e.clone()
+            ent.verified_at = cicatrix.core.STAMP_BASE
+            ent.dirty = false
+            loaded_entries.push(move ent)
+        }
+        store_opt = Option.Some(move store)
+    }
+    let base: cicatrix.core.Stamp = cicatrix.core.Stamp { epoch: epoch, seq: 0u64 }
+    let core: Core = Core {
+        table: cicatrix.memo.Table.new(),
+        history: Map.new<cicatrix.core.Slot, Vec<cicatrix.memo.Entry>>(),
+        specs: Map.new<cicatrix.core.QueryId, cicatrix.core.Spec>(),
+        keys: Map.new<cicatrix.core.Fingerprint, Vec<u8>>(),
+        revision: base,
+        epoch: epoch,
+        stats: cicatrix.obs.Stats.new(),
+        events: Vec.new<cicatrix.obs.Event>(),
+        event_capacity: options.event_capacity,
+        cancel_floor: Option.None,
+        execs: Map.new<u64, ExecState>(),
+        next_exec: 1u64,
+        flights: Vec.new<Flight>(),
+        cutoffs: Map.new<cicatrix.core.Slot, cicatrix.core.Stamp>(),
+        max_entries: options.max_entries,
+        durability: options.durability,
+    }
+    for kb in move keybacks {
+        let fp: cicatrix.core.Fingerprint = kb.0
+        let b: Vec<u8> = kb.1
+        core.keys.insert(fp, move b)
+    }
+    for e in move loaded_entries {
+        cicatrix.memo.Table.put(mut core.table, move e)
+    }
+    if options.dir.len() > 0u64 {
+        core.stats.restored = core.stats.restored + loaded_entries_count
+        push_event(mut core, .Restored { entries: loaded_entries_count, corrupt: loaded_corrupt, skipped: loaded_skipped })
+    }
+    Runtime {
+        core: std.sync.Shared.new_mutex<Core>(move core),
+        store: store_opt,
+        max_entries: options.max_entries,
+        defs: Vec.new<QueryDef>(),
+    }
+}
+
+pub fn cicatrix.engine.Runtime.declare<Q: Query>(mut rt: Runtime) -> cicatrix.core.QueryId fails { cicatrix.core.Error } {
+    let spec: cicatrix.core.Spec = Q.spec()
+    let id: cicatrix.core.QueryId = cicatrix.core.QueryId { name: spec.name.clone(), version: spec.version }
+    let func: (fn(Db, cicatrix.core.Key) -> Result<cicatrix.core.Value, cicatrix.core.Error>) = { db: Db, key: cicatrix.core.Key => call_query<Q>(db, key) }
+    let res: Option<cicatrix.core.Error> = std.sync.Shared.with_mutex<Core, Option<cicatrix.core.Error>>(rt.core, |mut c: Core| -> Option<cicatrix.core.Error> {
+        if c.specs.contains(id.clone()) {
+            return Option.Some(cicatrix.core.Error.DuplicateQuery { query: id.clone() })
+        }
+        c.specs.insert(id.clone(), spec.clone())
+        Option.None
+    })
+    match res {
+        .None => {
+            rt.defs.push(QueryDef { id: id.clone(), spec: spec.clone(), compute: Option.Some(func) })
+            id
+        },
+        .Some(e) => fail e,
+    }
+}
+
+pub fn cicatrix.engine.Runtime.input(mut rt: Runtime, spec: cicatrix.core.Spec) -> cicatrix.core.QueryId fails { cicatrix.core.Error } {
+    let s: cicatrix.core.Spec = spec.clone()
+    s.kind = .Input
+    let id: cicatrix.core.QueryId = cicatrix.core.QueryId { name: s.name.clone(), version: s.version }
+    let res: Option<cicatrix.core.Error> = std.sync.Shared.with_mutex<Core, Option<cicatrix.core.Error>>(rt.core, |mut c: Core| -> Option<cicatrix.core.Error> {
+        if c.specs.contains(id.clone()) {
+            return Option.Some(cicatrix.core.Error.DuplicateQuery { query: id.clone() })
+        }
+        c.specs.insert(id.clone(), s.clone())
+        Option.None
+    })
+    match res {
+        .None => {
+            rt.defs.push(QueryDef { id: id.clone(), spec: s.clone(), compute: Option.None })
+            id
+        },
+        .Some(e) => fail e,
+    }
+}
+
+pub fn cicatrix.engine.Runtime.set(mut rt: Runtime, id: cicatrix.core.QueryId, key: cicatrix.core.Key, value: cicatrix.core.Value) -> cicatrix.core.Stamp fails { cicatrix.core.Error } {
+    let kfp: cicatrix.core.Fingerprint = cicatrix.core.Key.fingerprint(key)
+    let res: Result<cicatrix.core.Stamp, cicatrix.core.Error> = std.sync.Shared.with_mutex<Core, Result<cicatrix.core.Stamp, cicatrix.core.Error>>(rt.core, |mut c: Core| -> Result<cicatrix.core.Stamp, cicatrix.core.Error> {
+        match c.specs.lookup(id.clone()) {
+            .None => Result.Err(cicatrix.core.Error.UnknownQuery { query: id.clone() }),
+            .Some(spec) => {
+                if spec.kind != .Input {
+                    return Result.Err(cicatrix.core.Error.BadValue { query: id.clone(), why: "query is derived" })
+                }
+                let fp: cicatrix.core.Fingerprint = cicatrix.core.fingerprint(value.bytes.view_of())
+                let slot: cicatrix.core.Slot = cicatrix.core.Slot { query: id.clone(), key: kfp }
+                match lookup_version(c, slot, c.revision) {
+                    .Some(old) => {
+                        if old.value_fp == fp {
+                            return Result.Ok(c.revision)
+                        }
+                    },
+                    .None => {}
+                }
+                let at: cicatrix.core.Stamp = cicatrix.core.Stamp { epoch: c.epoch, seq: c.revision.seq + 1u64 }
+                let e: cicatrix.memo.Entry = cicatrix.memo.Entry.new(id.clone(), kfp, value.bytes.clone(), at)
+                e.verified_at = at
+                e.durability = spec.durability
+                put_version(mut c, slot, move e)
+                c.revision = at
+                if !c.keys.contains(kfp) {
+                    c.keys.insert(kfp, key.bytes.clone())
+                }
+                Result.Ok(at)
+            },
+        }
+    })
+    match res {
+        .Ok(s) => s,
+        .Err(e) => fail e,
+    }
+}
+
+pub fn cicatrix.engine.Runtime.snapshot(rt: Runtime) -> Snapshot fails { cicatrix.core.Error } {
+    let at: cicatrix.core.Stamp = std.sync.Shared.with_mutex<Core, cicatrix.core.Stamp>(rt.core, |mut c: Core| -> cicatrix.core.Stamp {
+        c.revision
+    })
+    Snapshot { core: std.sync.Shared.share(rt.core), at: at, defs: rt.defs.clone() }
+}
+
+pub fn cicatrix.engine.Runtime.revision(rt: Runtime) -> cicatrix.core.Stamp {
+    std.sync.Shared.with_mutex<Core, cicatrix.core.Stamp>(rt.core, |mut c: Core| -> cicatrix.core.Stamp {
+        c.revision
+    })
+}
+
+pub fn cicatrix.engine.Runtime.cancel(rt: Runtime) {
+    std.sync.Shared.with_mutex<Core, ()>(rt.core, |mut c: Core| -> () {
+        c.cancel_floor = Option.Some(c.revision)
+    })
+}
+
+pub fn cicatrix.engine.Runtime.len(rt: Runtime) -> u64 {
+    std.sync.Shared.with_mutex<Core, u64>(rt.core, |mut c: Core| -> u64 {
+        cicatrix.memo.Table.len(c.table)
+    })
+}
+
+pub fn cicatrix.engine.Runtime.find(rt: Runtime, name: str) -> Option<cicatrix.core.QueryId> {
+    std.sync.Shared.with_mutex<Core, Option<cicatrix.core.QueryId>>(rt.core, |mut c: Core| -> Option<cicatrix.core.QueryId> {
+        let best: Option<cicatrix.core.QueryId> = Option.None
+        let best_v: u32 = 0u32
+        let have: bool = false
+        for k in c.specs.keys_view() {
+            if k.name == name {
+                if !have || k.version > best_v {
+                    best = Option.Some(k.clone())
+                    best_v = k.version
+                    have = true
+                }
+            }
+        }
+        best
+    })
+}
+
+pub fn cicatrix.engine.Runtime.stats(rt: Runtime) -> cicatrix.obs.Stats {
+    std.sync.Shared.with_mutex<Core, cicatrix.obs.Stats>(rt.core, |mut c: Core| -> cicatrix.obs.Stats {
+        c.stats
+    })
+}
+
+pub fn cicatrix.engine.Runtime.events(rt: Runtime) -> Vec<cicatrix.obs.Event> {
+    std.sync.Shared.with_mutex<Core, Vec<cicatrix.obs.Event>>(rt.core, |mut c: Core| -> Vec<cicatrix.obs.Event> {
+        let out: Vec<cicatrix.obs.Event> = Vec.new<cicatrix.obs.Event>()
+        for e in c.events {
+            out.push(e.clone())
+        }
+        out
+    })
+}
+
+pub fn cicatrix.engine.Runtime.explain(rt: Runtime, id: cicatrix.core.QueryId, key: cicatrix.core.Key) -> cicatrix.obs.Trace fails { cicatrix.core.Error } {
+    let kfp: cicatrix.core.Fingerprint = cicatrix.core.Key.fingerprint(key)
+    let res: Result<cicatrix.obs.Trace, cicatrix.core.Error> = std.sync.Shared.with_mutex<Core, Result<cicatrix.obs.Trace, cicatrix.core.Error>>(rt.core, |mut c: Core| -> Result<cicatrix.obs.Trace, cicatrix.core.Error> {
+        match c.specs.lookup(id.clone()) {
+            .None => Result.Err(cicatrix.core.Error.UnknownQuery { query: id.clone() }),
+            .Some(spec) => {
+                let slot: cicatrix.core.Slot = cicatrix.core.Slot { query: id.clone(), key: kfp }
+                match lookup_version(c, slot, c.revision) {
+                    .None => Result.Ok(cicatrix.obs.Trace {
+                        query: id.clone(),
+                        key: kfp,
+                        value_fp: zero_fp(),
+                        changed_at: cicatrix.core.STAMP_BASE,
+                        verified_at: cicatrix.core.STAMP_BASE,
+                        durability: spec.durability,
+                        executions: 0u32,
+                        reason: .Missing,
+                        deps: Vec.new<cicatrix.obs.TraceDep>(),
+                    }),
+                    .Some(e) => {
+                        let reason: cicatrix.obs.Reason = .Computed
+                        if spec.kind == .Input {
+                            reason = .Input
+                        } else {
+                            match c.cutoffs.lookup(slot.clone()) {
+                                .Some(st) => {
+                                    if st == e.verified_at { reason = .Cutoff }
+                                },
+                                .None => {}
+                            }
+                            if reason == .Computed && e.verified_at == c.revision {
+                                reason = .Cached
+                            }
+                        }
+                        let tdeps: Vec<cicatrix.obs.TraceDep> = Vec.new<cicatrix.obs.TraceDep>()
+                        let deps: Vec<cicatrix.core.Dep> = e.deps.clone()
+                        for d in deps {
+                            let dslot: cicatrix.core.Slot = cicatrix.core.Slot { query: d.query.clone(), key: d.key }
+                            let cur_stamp: cicatrix.core.Stamp = d.changed_at
+                            match lookup_version(c, dslot, c.revision) {
+                                .Some(dep_e) => { cur_stamp = dep_e.changed_at },
+                                .None => {}
+                            }
+                            tdeps.push(cicatrix.obs.TraceDep {
+                                query: d.query.clone(),
+                                key: d.key,
+                                changed_at: cur_stamp,
+                                changed_since: cur_stamp > e.verified_at,
+                            })
+                        }
+                        Result.Ok(cicatrix.obs.Trace {
+                            query: e.query.clone(),
+                            key: e.key,
+                            value_fp: e.value_fp,
+                            changed_at: e.changed_at,
+                            verified_at: e.verified_at,
+                            durability: e.durability,
+                            executions: e.executions,
+                            reason: reason,
+                            deps: tdeps,
+                        })
+                    },
+                }
+            },
+        }
+    })
+    match res {
+        .Ok(t) => t,
+        .Err(e) => fail e,
+    }
+}
+
+pub fn cicatrix.engine.Runtime.dot(rt: Runtime) -> str {
+    let entries: Vec<cicatrix.memo.Entry> = std.sync.Shared.with_mutex<Core, Vec<cicatrix.memo.Entry>>(rt.core, |mut c: Core| -> Vec<cicatrix.memo.Entry> {
+        let out: Vec<cicatrix.memo.Entry> = Vec.new<cicatrix.memo.Entry>()
+        for s in cicatrix.memo.Table.slots(c.table) {
+            match cicatrix.memo.Table.peek(c.table, s) {
+                .Some(e) => out.push(e),
+                .None => {}
+            }
+        }
+        out
+    })
+    cicatrix.obs.dot(entries)
+}
+
+pub fn cicatrix.engine.Runtime.flush(mut rt: Runtime) -> u64 fails { cicatrix.core.Error } {
+    let max: u64 = rt.max_entries
+    if max > 0u64 {
+        std.sync.Shared.with_mutex<Core, ()>(rt.core, |mut c: Core| -> () {
+            let len: u64 = cicatrix.memo.Table.len(c.table)
+            if len > max {
+                let victims: Vec<cicatrix.core.Slot> = cicatrix.memo.Table.oldest(c.table, len - max)
+                for v in victims {
+                    if cicatrix.memo.Table.drop(mut c.table, v) {
+                        c.stats.evictions = c.stats.evictions + 1u64
+                        push_event(mut c, .DidEvict { query: v.query.clone(), key: v.key })
+                    }
+                }
+            }
+        })
+    }
+    let moved: Option<cicatrix.disk.Store> = std.mem.replace(mut rt.store, Option.None)
+    match moved {
+        .None => 0u64,
+        .Some(store) => {
+            let count: u64 = try {
+                let slots: Vec<cicatrix.core.Slot> = std.sync.Shared.with_mutex<Core, Vec<cicatrix.core.Slot>>(rt.core, |mut c: Core| -> Vec<cicatrix.core.Slot> {
+                    cicatrix.memo.Table.slots(c.table)
+                })
+                let n: u64 = 0u64
+                for slot in slots {
+                    let e_opt: Option<cicatrix.memo.Entry> = std.sync.Shared.with_mutex<Core, Option<cicatrix.memo.Entry>>(rt.core, |mut c: Core| -> Option<cicatrix.memo.Entry> {
+                        cicatrix.memo.Table.peek(c.table, slot.clone())
+                    })
+                    match e_opt {
+                        .Some(e) => {
+                            if e.dirty {
+                                cicatrix.disk.Store.put(mut store, e.clone())?
+                                std.sync.Shared.with_mutex<Core, ()>(rt.core, |mut c: Core| -> () {
+                                    match cicatrix.memo.Table.take(mut c.table, slot) {
+                                        .Some(cur) => {
+                                            cur.dirty = false
+                                            cicatrix.memo.Table.put(mut c.table, move cur)
+                                        },
+                                        .None => {}
+                                    }
+                                })
+                                n = n + 1u64
+                            }
+                        },
+                        .None => {}
+                    }
+                }
+                n
+            } catch {
+                e => {
+                    rt.store = Option.Some(move store)
+                    fail e
+                }
+            }
+            rt.store = Option.Some(move store)
+            count
+        },
+    }
+}
+
+pub fn cicatrix.engine.Runtime.close(move rt: Runtime) -> u64 fails { cicatrix.core.Error } {
+    let flushed: Result<u64, cicatrix.core.Error> = try {
+        Result.Ok(cicatrix.engine.Runtime.flush(mut rt)?)
+    } catch {
+        e => Result.Err(e)
+    }
+    let Runtime { core, store, max_entries, defs } = move rt
+    release_core(move core)
+    match flushed {
+        .Ok(count) => count,
+        .Err(e) => fail e,
+    }
+}
+
+pub fn cicatrix.engine.Snapshot.get<Q: Query>(snap: Snapshot, key: cicatrix.core.Key) -> cicatrix.core.Value fails { cicatrix.core.Error } {
+    let id: cicatrix.core.QueryId = query_id_of<Q>()
+    cicatrix.engine.Snapshot.get_by(snap, id, key)?
+}
+
+pub fn cicatrix.engine.Snapshot.get_by(snap: Snapshot, id: cicatrix.core.QueryId, key: cicatrix.core.Key) -> cicatrix.core.Value fails { cicatrix.core.Error } {
+    let kfp: cicatrix.core.Fingerprint = cicatrix.core.Key.fingerprint(key)
+    remember_key(snap.core, kfp, key.bytes)
+    let slot: cicatrix.core.Slot = cicatrix.core.Slot { query: id.clone(), key: kfp }
+    let exec: u64 = alloc_exec(snap.core)
+    let res: Result<Fetched, cicatrix.core.Error> = try {
+        Result.Ok(fetch_slot(snap.core, snap.at, slot, exec, snap.defs)?)
+    } catch {
+        e => Result.Err(e)
+    }
+    free_exec(snap.core, exec)
+    match res {
+        .Ok(f) => cicatrix.core.Value.new(f.value),
+        .Err(e) => fail e,
+    }
+}
+
+pub fn cicatrix.engine.Snapshot.revision(snap: Snapshot) -> cicatrix.core.Stamp { snap.at }
+
+pub fn cicatrix.engine.Snapshot.is_cancelled(snap: Snapshot) -> bool {
+    std.sync.Shared.with_mutex<Core, bool>(snap.core, |mut c: Core| -> bool {
+        is_cancelled_c(c, snap.at)
+    })
+}
+
+/// Releases the snapshot's share of the runtime core. Every snapshot must be closed once.
+pub fn cicatrix.engine.Snapshot.close(move snap: Snapshot) {
+    release_core(move snap.core)
+}
+
+pub fn cicatrix.engine.Db.get<Q: Query>(db: Db, key: cicatrix.core.Key) -> cicatrix.core.Value fails { cicatrix.core.Error } {
+    let id: cicatrix.core.QueryId = query_id_of<Q>()
+    let kfp: cicatrix.core.Fingerprint = cicatrix.core.Key.fingerprint(key)
+    remember_key(db.core, kfp, key.bytes)
+    let slot: cicatrix.core.Slot = cicatrix.core.Slot { query: id.clone(), key: kfp }
+    let fetched: Fetched = fetch_typed<Q>(db.core, db.at, slot.clone(), db.exec)?
+    checkpoint(db.core, db.at, slot)?
+    record_dep(db.core, db.exec, db.frame, cicatrix.core.Dep { query: id.clone(), key: kfp, changed_at: fetched.changed_at })
+    cicatrix.core.Value.new(fetched.value)
+}
+
+pub fn cicatrix.engine.Db.get_by(db: Db, id: cicatrix.core.QueryId, key: cicatrix.core.Key) -> cicatrix.core.Value fails { cicatrix.core.Error } {
+    let kfp: cicatrix.core.Fingerprint = cicatrix.core.Key.fingerprint(key)
+    remember_key(db.core, kfp, key.bytes)
+    let slot: cicatrix.core.Slot = cicatrix.core.Slot { query: id.clone(), key: kfp }
+    let fetched: Fetched = fetch_slot(db.core, db.at, slot, db.exec, db.defs)?
+    checkpoint(db.core, db.at, slot)?
+    record_dep(db.core, db.exec, db.frame, cicatrix.core.Dep { query: id.clone(), key: kfp, changed_at: fetched.changed_at })
+    cicatrix.core.Value.new(fetched.value)
+}
+
+pub fn cicatrix.engine.Db.revision(db: Db) -> cicatrix.core.Stamp { db.at }
+
+pub fn cicatrix.engine.Runtime.shared_snapshot(rt: Runtime) -> SharedSnapshot fails { cicatrix.core.Error } {
+    let at: cicatrix.core.Stamp = std.sync.Shared.with_mutex<Core, cicatrix.core.Stamp>(rt.core, |mut c: Core| -> cicatrix.core.Stamp {
+        c.revision
+    })
+    SharedSnapshot { core: std.sync.Shared.share(rt.core), at: at }
+}
+
+pub fn cicatrix.engine.Snapshot.shared_snapshot(snap: Snapshot) -> SharedSnapshot {
+    SharedSnapshot { core: std.sync.Shared.share(snap.core), at: snap.at }
+}
+
+pub fn cicatrix.engine.SharedSnapshot.get<Q: Query>(ss: SharedSnapshot, key: cicatrix.core.Key) -> cicatrix.core.Value fails { cicatrix.core.Error } {
+    let id: cicatrix.core.QueryId = query_id_of<Q>()
+    let kfp: cicatrix.core.Fingerprint = cicatrix.core.Key.fingerprint(key)
+    remember_key(ss.core, kfp, key.bytes)
+    let slot: cicatrix.core.Slot = cicatrix.core.Slot { query: id, key: kfp }
+    let exec: u64 = alloc_exec(ss.core)
+    let res: Result<Fetched, cicatrix.core.Error> = try {
+        Result.Ok(fetch_typed<Q>(ss.core, ss.at, slot, exec)?)
+    } catch {
+        e => Result.Err(e)
+    }
+    free_exec(ss.core, exec)
+    match res {
+        .Ok(f) => cicatrix.core.Value.new(f.value),
+        .Err(e) => fail e,
+    }
+}
+
+pub fn cicatrix.engine.SharedSnapshot.get_by(ss: SharedSnapshot, id: cicatrix.core.QueryId, key: cicatrix.core.Key) -> cicatrix.core.Value fails { cicatrix.core.Error } {
+    let kfp: cicatrix.core.Fingerprint = cicatrix.core.Key.fingerprint(key)
+    remember_key(ss.core, kfp, key.bytes)
+    let slot: cicatrix.core.Slot = cicatrix.core.Slot { query: id.clone(), key: kfp }
+    let exec: u64 = alloc_exec(ss.core)
+    let res: Result<Fetched, cicatrix.core.Error> = try {
+        Result.Ok(fetch_shared_input(ss.core, ss.at, slot, exec)?)
+    } catch {
+        e => Result.Err(e)
+    }
+    free_exec(ss.core, exec)
+    match res {
+        .Ok(f) => cicatrix.core.Value.new(f.value),
+        .Err(e) => fail e,
+    }
+}
+
+pub fn cicatrix.engine.SharedSnapshot.stats(ss: SharedSnapshot) -> cicatrix.obs.Stats {
+    std.sync.Shared.with_mutex<Core, cicatrix.obs.Stats>(ss.core, |mut c: Core| -> cicatrix.obs.Stats {
+        c.stats
+    })
+}
+
+pub fn cicatrix.engine.SharedSnapshot.len(ss: SharedSnapshot) -> u64 {
+    std.sync.Shared.with_mutex<Core, u64>(ss.core, |mut c: Core| -> u64 {
+        cicatrix.memo.Table.len(c.table)
+    })
+}
+
+pub fn cicatrix.engine.SharedSnapshot.revision(ss: SharedSnapshot) -> cicatrix.core.Stamp { ss.at }
+
+pub fn cicatrix.engine.SharedSnapshot.is_cancelled(ss: SharedSnapshot) -> bool {
+    std.sync.Shared.with_mutex<Core, bool>(ss.core, |mut c: Core| -> bool {
+        is_cancelled_c(c, ss.at)
+    })
+}
+
+pub fn cicatrix.engine.SharedSnapshot.close(move ss: SharedSnapshot) {
+    release_core(move ss.core)
+}

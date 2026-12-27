@@ -1,0 +1,539 @@
+namespace cicatrix.gates
+
+priv fn q5id(name: str) -> cicatrix.core.QueryId {
+    cicatrix.core.QueryId { name: name.clone(), version: 1u32 }
+}
+
+priv fn as5_u64(v: cicatrix.core.Value, d: u64) -> u64 {
+    match cicatrix.core.Value.as_u64(v) {
+        .Some(n) => n,
+        .None => d,
+    }
+}
+
+priv fn close5_rt(move rt: cicatrix.engine.Runtime) {
+    let _ = try { cicatrix.engine.Runtime.close(move rt)? } catch { e => { let _ = e; 0u64 } }
+}
+
+priv fn close5_ss(move ss: cicatrix.engine.SharedSnapshot) {
+    cicatrix.engine.SharedSnapshot.close(move ss)
+}
+
+priv fn in5_spec(name: str) -> cicatrix.core.Spec {
+    cicatrix.core.Spec { name: name.clone(), version: 1u32, kind: .Input, durability: .Low }
+}
+
+priv fn der5_spec(name: str) -> cicatrix.core.Spec {
+    cicatrix.core.Spec { name: name.clone(), version: 1u32, kind: .Derived, durability: .Low }
+}
+
+priv struct G5Q {}
+impl cicatrix.engine.Query for G5Q {
+    fn spec() -> cicatrix.core.Spec { der5_spec("g5_q") }
+    fn compute(db: cicatrix.engine.Db, key: cicatrix.core.Key) -> cicatrix.core.Value fails { cicatrix.core.Error } {
+        let v = cicatrix.engine.Db.get_by(db, q5id("g5_in"), key)?
+        cicatrix.core.Value.from_u64(as5_u64(v, 0u64) + 1u64)
+    }
+}
+
+priv struct G5C1 {}
+impl cicatrix.engine.Query for G5C1 {
+    fn spec() -> cicatrix.core.Spec { der5_spec("g5_c1") }
+    fn compute(db: cicatrix.engine.Db, key: cicatrix.core.Key) -> cicatrix.core.Value fails { cicatrix.core.Error } {
+        let v = cicatrix.engine.Db.get_by(db, q5id("g5_chain_in"), key)?
+        cicatrix.core.Value.from_u64(as5_u64(v, 0u64) + 1u64)
+    }
+}
+
+priv struct G5C2 {}
+impl cicatrix.engine.Query for G5C2 {
+    fn spec() -> cicatrix.core.Spec { der5_spec("g5_c2") }
+    fn compute(db: cicatrix.engine.Db, key: cicatrix.core.Key) -> cicatrix.core.Value fails { cicatrix.core.Error } {
+        let v = cicatrix.engine.Db.get<G5C1>(db, key)?
+        cicatrix.core.Value.from_u64(as5_u64(v, 0u64) + 1u64)
+    }
+}
+
+priv struct G5C3 {}
+impl cicatrix.engine.Query for G5C3 {
+    fn spec() -> cicatrix.core.Spec { der5_spec("g5_c3") }
+    fn compute(db: cicatrix.engine.Db, key: cicatrix.core.Key) -> cicatrix.core.Value fails { cicatrix.core.Error } {
+        let v = cicatrix.engine.Db.get<G5C2>(db, key)?
+        cicatrix.core.Value.from_u64(as5_u64(v, 0u64) + 1u64)
+    }
+}
+
+priv struct G5C4 {}
+impl cicatrix.engine.Query for G5C4 {
+    fn spec() -> cicatrix.core.Spec { der5_spec("g5_c4") }
+    fn compute(db: cicatrix.engine.Db, key: cicatrix.core.Key) -> cicatrix.core.Value fails { cicatrix.core.Error } {
+        let v = cicatrix.engine.Db.get<G5C3>(db, key)?
+        cicatrix.core.Value.from_u64(as5_u64(v, 0u64) + 1u64)
+    }
+}
+
+priv struct G5C5 {}
+impl cicatrix.engine.Query for G5C5 {
+    fn spec() -> cicatrix.core.Spec { der5_spec("g5_c5") }
+    fn compute(db: cicatrix.engine.Db, key: cicatrix.core.Key) -> cicatrix.core.Value fails { cicatrix.core.Error } {
+        let v = cicatrix.engine.Db.get<G5C4>(db, key)?
+        cicatrix.core.Value.from_u64(as5_u64(v, 0u64) + 1u64)
+    }
+}
+
+priv struct G5Self {}
+impl cicatrix.engine.Query for G5Self {
+    fn spec() -> cicatrix.core.Spec { der5_spec("g5_self") }
+    fn compute(db: cicatrix.engine.Db, key: cicatrix.core.Key) -> cicatrix.core.Value fails { cicatrix.core.Error } {
+        cicatrix.engine.Db.get<G5Self>(db, key)?
+    }
+}
+
+
+priv fn g5_input(mut rt: cicatrix.engine.Runtime, name: str) -> bool {
+    let r: bool = try {
+        let _ = cicatrix.engine.Runtime.input(mut rt, in5_spec(name))?
+        true
+    } catch {
+        e => { let _ = e; false }
+    }
+    r
+}
+
+priv fn g5_declare_q(mut rt: cicatrix.engine.Runtime) -> bool {
+    let r: bool = try {
+        let _ = cicatrix.engine.Runtime.declare<G5Q>(mut rt)?
+        true
+    } catch {
+        e => { let _ = e; false }
+    }
+    r
+}
+
+priv fn g5_declare_chain(mut rt: cicatrix.engine.Runtime) -> bool {
+    let ok: bool = true
+    let r1: bool = try { let _ = cicatrix.engine.Runtime.declare<G5C1>(mut rt)?; true } catch { e => { let _ = e; false } }
+    let r2: bool = try { let _ = cicatrix.engine.Runtime.declare<G5C2>(mut rt)?; true } catch { e => { let _ = e; false } }
+    let r3: bool = try { let _ = cicatrix.engine.Runtime.declare<G5C3>(mut rt)?; true } catch { e => { let _ = e; false } }
+    let r4: bool = try { let _ = cicatrix.engine.Runtime.declare<G5C4>(mut rt)?; true } catch { e => { let _ = e; false } }
+    let r5: bool = try { let _ = cicatrix.engine.Runtime.declare<G5C5>(mut rt)?; true } catch { e => { let _ = e; false } }
+    ok = r1 && r2 && r3 && r4 && r5
+    ok
+}
+
+priv fn g5_declare_self(mut rt: cicatrix.engine.Runtime) -> bool {
+    let r: bool = try {
+        let _ = cicatrix.engine.Runtime.declare<G5Self>(mut rt)?
+        true
+    } catch {
+        e => { let _ = e; false }
+    }
+    r
+}
+
+priv fn g5_set(mut rt: cicatrix.engine.Runtime, id: cicatrix.core.QueryId, k: u64, v: u64) -> bool {
+    let r: bool = try {
+        let _ = cicatrix.engine.Runtime.set(mut rt, id, cicatrix.core.Key.from_u64(k), cicatrix.core.Value.from_u64(v))?
+        true
+    } catch {
+        e => { let _ = e; false }
+    }
+    r
+}
+
+priv fn g5_get_q(ss: cicatrix.engine.SharedSnapshot, k: u64) -> u64 {
+    let res: Result<cicatrix.core.Value, cicatrix.core.Error> = try {
+        Result.Ok(cicatrix.engine.SharedSnapshot.get<G5Q>(ss, cicatrix.core.Key.from_u64(k))?)
+    } catch {
+        e => Result.Err(e)
+    }
+    match res {
+        .Ok(v) => as5_u64(v, 9999u64),
+        .Err(_) => 9999u64,
+    }
+}
+
+priv fn g5_score(ss: cicatrix.engine.SharedSnapshot) -> u64 {
+    let s: u64 = 0u64
+    for i in 0..100u64 {
+        let v = g5_get_q(ss, i)
+        if v == i + 1u64 { s = s + 1u64 }
+    }
+    s
+}
+
+priv fn g5_chain_root(ss: cicatrix.engine.SharedSnapshot, k: u64) -> u64 {
+    let res: Result<cicatrix.core.Value, cicatrix.core.Error> = try {
+        Result.Ok(cicatrix.engine.SharedSnapshot.get<G5C5>(ss, cicatrix.core.Key.from_u64(k))?)
+    } catch {
+        e => Result.Err(e)
+    }
+    match res {
+        .Ok(v) => as5_u64(v, 9999u64),
+        .Err(_) => 9999u64,
+    }
+}
+
+priv fn g5_self_res(ss: cicatrix.engine.SharedSnapshot) -> u64 {
+    let res: Result<cicatrix.core.Value, cicatrix.core.Error> = try {
+        Result.Ok(cicatrix.engine.SharedSnapshot.get<G5Self>(ss, cicatrix.core.Key.from_u64(0u64))?)
+    } catch {
+        e => Result.Err(e)
+    }
+    match res {
+        .Ok(v) => as5_u64(v, 0u64),
+        .Err(_) => 1u64,
+    }
+}
+
+priv fn g5_cancel_get(ss: cicatrix.engine.SharedSnapshot) -> bool {
+    let res: Result<cicatrix.core.Value, cicatrix.core.Error> = try {
+        Result.Ok(cicatrix.engine.SharedSnapshot.get<G5Q>(ss, cicatrix.core.Key.from_u64(0u64))?)
+    } catch {
+        e => Result.Err(e)
+    }
+    match res {
+        .Err(cicatrix.core.Error.Cancelled) => true,
+        e => { let _ = e; false },
+    }
+}
+
+priv fn g5_fiber_ok() -> bool {
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        scope {
+            let f = fork { 1u64 }
+            std.tasks.Task.join_ok(move f) == 1u64
+        }
+    }
+}
+
+priv fn g5_run_same_slots(mut rt: cicatrix.engine.Runtime) -> u64 {
+    assert g5_input(mut rt, "g5_in")
+    assert g5_declare_q(mut rt)
+    let input = q5id("g5_in")
+    for i in 0..100u64 {
+        assert g5_set(mut rt, input, i, i)
+    }
+    let ss_opt: Option<cicatrix.engine.SharedSnapshot> = try {
+        Option.Some(cicatrix.engine.Runtime.shared_snapshot(rt)?)
+    } catch {
+        e => { let _ = e; Option.None }
+    }
+    let .Some(ss) = ss_opt else { return 0u64 }
+    let total: u64 = provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        scope {
+            let f0 = fork { g5_score(ss) }
+            let f1 = fork { g5_score(ss) }
+            let f2 = fork { g5_score(ss) }
+            let f3 = fork { g5_score(ss) }
+            let f4 = fork { g5_score(ss) }
+            let f5 = fork { g5_score(ss) }
+            let f6 = fork { g5_score(ss) }
+            let f7 = fork { g5_score(ss) }
+            let j0 = std.tasks.Task.join_ok(move f0)
+            let j1 = std.tasks.Task.join_ok(move f1)
+            let j2 = std.tasks.Task.join_ok(move f2)
+            let j3 = std.tasks.Task.join_ok(move f3)
+            let j4 = std.tasks.Task.join_ok(move f4)
+            let j5 = std.tasks.Task.join_ok(move f5)
+            let j6 = std.tasks.Task.join_ok(move f6)
+            let j7 = std.tasks.Task.join_ok(move f7)
+            j0 + j1 + j2 + j3 + j4 + j5 + j6 + j7
+        }
+    }
+    close5_ss(move ss)
+    total
+}
+
+priv fn g5_run_one_slot(mut rt: cicatrix.engine.Runtime) -> u64 {
+    assert g5_input(mut rt, "g5_in")
+    assert g5_declare_q(mut rt)
+    assert g5_set(mut rt, q5id("g5_in"), 0u64, 41u64)
+    let ss_opt: Option<cicatrix.engine.SharedSnapshot> = try {
+        Option.Some(cicatrix.engine.Runtime.shared_snapshot(rt)?)
+    } catch {
+        e => { let _ = e; Option.None }
+    }
+    let .Some(ss) = ss_opt else { return 0u64 }
+    let total: u64 = provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        scope {
+            let f0 = fork { g5_get_q(ss, 0u64) }
+            let f1 = fork { g5_get_q(ss, 0u64) }
+            let f2 = fork { g5_get_q(ss, 0u64) }
+            let f3 = fork { g5_get_q(ss, 0u64) }
+            let f4 = fork { g5_get_q(ss, 0u64) }
+            let f5 = fork { g5_get_q(ss, 0u64) }
+            let f6 = fork { g5_get_q(ss, 0u64) }
+            let f7 = fork { g5_get_q(ss, 0u64) }
+            let j0 = std.tasks.Task.join_ok(move f0)
+            let j1 = std.tasks.Task.join_ok(move f1)
+            let j2 = std.tasks.Task.join_ok(move f2)
+            let j3 = std.tasks.Task.join_ok(move f3)
+            let j4 = std.tasks.Task.join_ok(move f4)
+            let j5 = std.tasks.Task.join_ok(move f5)
+            let j6 = std.tasks.Task.join_ok(move f6)
+            let j7 = std.tasks.Task.join_ok(move f7)
+            j0 + j1 + j2 + j3 + j4 + j5 + j6 + j7
+        }
+    }
+    close5_ss(move ss)
+    total
+}
+
+priv fn g5_run_chains(mut rt: cicatrix.engine.Runtime) -> bool {
+    assert g5_input(mut rt, "g5_chain_in")
+    assert g5_declare_chain(mut rt)
+    let input = q5id("g5_chain_in")
+    for i in 0..8u64 {
+        assert g5_set(mut rt, input, i, i)
+    }
+    let ss_opt: Option<cicatrix.engine.SharedSnapshot> = try {
+        Option.Some(cicatrix.engine.Runtime.shared_snapshot(rt)?)
+    } catch {
+        e => { let _ = e; Option.None }
+    }
+    let .Some(ss) = ss_opt else { return false }
+    let matched: bool = provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        scope {
+            let f0 = fork { g5_chain_root(ss, 0u64) }
+            let f1 = fork { g5_chain_root(ss, 1u64) }
+            let f2 = fork { g5_chain_root(ss, 2u64) }
+            let f3 = fork { g5_chain_root(ss, 3u64) }
+            let f4 = fork { g5_chain_root(ss, 4u64) }
+            let f5 = fork { g5_chain_root(ss, 5u64) }
+            let f6 = fork { g5_chain_root(ss, 6u64) }
+            let f7 = fork { g5_chain_root(ss, 7u64) }
+            let j0 = std.tasks.Task.join_ok(move f0)
+            let j1 = std.tasks.Task.join_ok(move f1)
+            let j2 = std.tasks.Task.join_ok(move f2)
+            let j3 = std.tasks.Task.join_ok(move f3)
+            let j4 = std.tasks.Task.join_ok(move f4)
+            let j5 = std.tasks.Task.join_ok(move f5)
+            let j6 = std.tasks.Task.join_ok(move f6)
+            let j7 = std.tasks.Task.join_ok(move f7)
+            (j0 == 5u64 && j1 == 6u64 && j2 == 7u64 && j3 == 8u64 && j4 == 9u64 && j5 == 10u64 && j6 == 11u64 && j7 == 12u64)
+        }
+    }
+    close5_ss(move ss)
+    matched
+}
+
+priv fn g5_run_cancel(mut rt: cicatrix.engine.Runtime) -> (bool, bool) {
+    assert g5_input(mut rt, "g5_in")
+    assert g5_declare_q(mut rt)
+    assert g5_set(mut rt, q5id("g5_in"), 0u64, 5u64)
+    let ss_opt: Option<cicatrix.engine.SharedSnapshot> = try {
+        Option.Some(cicatrix.engine.Runtime.shared_snapshot(rt)?)
+    } catch {
+        e => { let _ = e; Option.None }
+    }
+    let .Some(ss) = ss_opt else { return (false, false) }
+    cicatrix.engine.Runtime.cancel(rt)
+    let cancelled = cicatrix.engine.SharedSnapshot.is_cancelled(ss)
+    let cancelled_err = g5_cancel_get(ss)
+    close5_ss(move ss)
+    (cancelled, cancelled_err)
+}
+
+priv fn g5_run_iscancel(mut rt: cicatrix.engine.Runtime) -> (bool, bool) {
+    let ss_opt: Option<cicatrix.engine.SharedSnapshot> = try {
+        Option.Some(cicatrix.engine.Runtime.shared_snapshot(rt)?)
+    } catch {
+        e => { let _ = e; Option.None }
+    }
+    let .Some(ss) = ss_opt else { return (true, true) }
+    let before = cicatrix.engine.SharedSnapshot.is_cancelled(ss)
+    cicatrix.engine.Runtime.cancel(rt)
+    let after = cicatrix.engine.SharedSnapshot.is_cancelled(ss)
+    close5_ss(move ss)
+    (before, after)
+}
+
+priv fn g5_run_not_revived(mut rt: cicatrix.engine.Runtime) -> (bool, bool, bool, u64) {
+    assert g5_input(mut rt, "g5_in")
+    assert g5_declare_q(mut rt)
+    assert g5_set(mut rt, q5id("g5_in"), 0u64, 1u64)
+    let old_opt: Option<cicatrix.engine.SharedSnapshot> = try {
+        Option.Some(cicatrix.engine.Runtime.shared_snapshot(rt)?)
+    } catch {
+        e => { let _ = e; Option.None }
+    }
+    let .Some(old) = old_opt else { return (false, false, true, 0u64) }
+    cicatrix.engine.Runtime.cancel(rt)
+    assert g5_set(mut rt, q5id("g5_in"), 0u64, 2u64)
+    let old_cancelled = cicatrix.engine.SharedSnapshot.is_cancelled(old)
+    let old_err = g5_cancel_get(old)
+    let fresh_opt: Option<cicatrix.engine.SharedSnapshot> = try {
+        Option.Some(cicatrix.engine.Runtime.shared_snapshot(rt)?)
+    } catch {
+        e => { let _ = e; Option.None }
+    }
+    let .Some(fresh) = fresh_opt else { close5_ss(move old); return (old_cancelled, old_err, true, 0u64) }
+    let fresh_cancelled = cicatrix.engine.SharedSnapshot.is_cancelled(fresh)
+    let fresh_val = g5_get_q(fresh, 0u64)
+    close5_ss(move fresh)
+    close5_ss(move old)
+    (old_cancelled, old_err, fresh_cancelled, fresh_val)
+}
+
+priv fn g5_run_pin(mut rt: cicatrix.engine.Runtime) -> (u64, u64, u64, bool) {
+    assert g5_input(mut rt, "g5_in")
+    assert g5_declare_q(mut rt)
+    assert g5_set(mut rt, q5id("g5_in"), 0u64, 10u64)
+    let old_opt: Option<cicatrix.engine.SharedSnapshot> = try {
+        Option.Some(cicatrix.engine.Runtime.shared_snapshot(rt)?)
+    } catch {
+        e => { let _ = e; Option.None }
+    }
+    let .Some(old) = old_opt else { return (0u64, 0u64, 0u64, false) }
+    let old_first = g5_get_q(old, 0u64)
+    assert g5_set(mut rt, q5id("g5_in"), 0u64, 20u64)
+    let fresh_opt: Option<cicatrix.engine.SharedSnapshot> = try {
+        Option.Some(cicatrix.engine.Runtime.shared_snapshot(rt)?)
+    } catch {
+        e => { let _ = e; Option.None }
+    }
+    let .Some(fresh) = fresh_opt else { close5_ss(move old); return (old_first, 0u64, 0u64, false) }
+    let fresh_val = g5_get_q(fresh, 0u64)
+    let old_again = g5_get_q(old, 0u64)
+    let old_rev = cicatrix.engine.SharedSnapshot.revision(old)
+    let fresh_rev = cicatrix.engine.SharedSnapshot.revision(fresh)
+    close5_ss(move fresh)
+    close5_ss(move old)
+    (old_first, fresh_val, old_again, old_rev < fresh_rev)
+}
+
+priv fn g5_run_self(mut rt: cicatrix.engine.Runtime) -> u64 {
+    assert g5_declare_self(mut rt)
+    let ss_opt: Option<cicatrix.engine.SharedSnapshot> = try {
+        Option.Some(cicatrix.engine.Runtime.shared_snapshot(rt)?)
+    } catch {
+        e => { let _ = e; Option.None }
+    }
+    let .Some(ss) = ss_opt else { return 0u64 }
+    let bad: u64 = provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        scope {
+            let f0 = fork { g5_self_res(ss) }
+            let f1 = fork { g5_self_res(ss) }
+            let f2 = fork { g5_self_res(ss) }
+            let f3 = fork { g5_self_res(ss) }
+            let j0 = std.tasks.Task.join_ok(move f0)
+            let j1 = std.tasks.Task.join_ok(move f1)
+            let j2 = std.tasks.Task.join_ok(move f2)
+            let j3 = std.tasks.Task.join_ok(move f3)
+            j0 + j1 + j2 + j3
+        }
+    }
+    close5_ss(move ss)
+    bad
+}
+
+priv fn g5_run_input_by_id(mut rt: cicatrix.engine.Runtime) -> u64 {
+    assert g5_input(mut rt, "g5_only_input")
+    assert g5_set(mut rt, q5id("g5_only_input"), 3u64, 77u64)
+    let ss_opt: Option<cicatrix.engine.SharedSnapshot> = try {
+        Option.Some(cicatrix.engine.Runtime.shared_snapshot(rt)?)
+    } catch {
+        e => { let _ = e; Option.None }
+    }
+    let .Some(ss) = ss_opt else { return 0u64 }
+    let res: Result<cicatrix.core.Value, cicatrix.core.Error> = try {
+        Result.Ok(cicatrix.engine.SharedSnapshot.get_by(ss, q5id("g5_only_input"), cicatrix.core.Key.from_u64(3u64))?)
+    } catch {
+        e => Result.Err(e)
+    }
+    let got = match res {
+        .Ok(v) => as5_u64(v, 0u64),
+        .Err(_) => 0u64,
+    }
+    close5_ss(move ss)
+    got
+}
+
+test "gate G5: eight fibers requesting the same 100 slots execute 100 times" {
+    let rt = cicatrix.engine.Runtime.new(cicatrix.engine.Options {})?
+    let total = g5_run_same_slots(mut rt)
+    let execs = cicatrix.engine.Runtime.stats(rt).executions
+    close5_rt(move rt)
+    assert total == 800u64
+    assert execs == 100u64
+}
+
+test "gate G5: eight fibers on one slot compute it once" {
+    let rt = cicatrix.engine.Runtime.new(cicatrix.engine.Options {})?
+    let total = g5_run_one_slot(mut rt)
+    let execs = cicatrix.engine.Runtime.stats(rt).executions
+    close5_rt(move rt)
+    assert total == 8u64 * 42u64
+    assert execs == 1u64
+}
+
+test "gate G5: eight fibers on disjoint chains match the serial model" {
+    let rt = cicatrix.engine.Runtime.new(cicatrix.engine.Options {})?
+    let matched = g5_run_chains(mut rt)
+    let execs = cicatrix.engine.Runtime.stats(rt).executions
+    close5_rt(move rt)
+    assert matched
+    assert execs == 40u64
+}
+
+test "gate G5: a cancelled snapshot returns Cancelled and writes no entry" {
+    let rt = cicatrix.engine.Runtime.new(cicatrix.engine.Options {})?
+    assert g5_fiber_ok()
+    let (cancelled, cancelled_err) = g5_run_cancel(mut rt)
+    let entries = cicatrix.engine.Runtime.len(rt)
+    let cancels = cicatrix.engine.Runtime.stats(rt).cancels
+    close5_rt(move rt)
+    assert cancelled
+    assert cancelled_err
+    assert entries == 1u64
+    assert cancels >= 1u64
+}
+
+test "gate G5: is_cancelled is false before cancel and true after" {
+    let rt = cicatrix.engine.Runtime.new(cicatrix.engine.Options {})?
+    assert g5_fiber_ok()
+    let (before, after) = g5_run_iscancel(mut rt)
+    close5_rt(move rt)
+    assert before == false
+    assert after == true
+}
+
+test "gate G5: a cancelled snapshot is not revived by a later set" {
+    let rt = cicatrix.engine.Runtime.new(cicatrix.engine.Options {})?
+    assert g5_fiber_ok()
+    let (old_cancelled, old_err, fresh_cancelled, fresh_val) = g5_run_not_revived(mut rt)
+    close5_rt(move rt)
+    assert old_cancelled
+    assert old_err
+    assert fresh_cancelled == false
+    assert fresh_val == 3u64
+}
+
+test "gate G5: a snapshot pin stays at its revision while a newer snapshot sees the edit" {
+    let rt = cicatrix.engine.Runtime.new(cicatrix.engine.Options {})?
+    assert g5_fiber_ok()
+    let (old_first, fresh_val, old_again, rev_lt) = g5_run_pin(mut rt)
+    close5_rt(move rt)
+    assert old_first == 11u64
+    assert fresh_val == 21u64
+    assert old_again == 11u64
+    assert rev_lt
+}
+
+test "gate G5: concurrent self-cycles cancel out without hanging or writing an entry" {
+    let rt = cicatrix.engine.Runtime.new(cicatrix.engine.Options {})?
+    let bad = g5_run_self(mut rt)
+    let entries = cicatrix.engine.Runtime.len(rt)
+    close5_rt(move rt)
+    assert bad == 4u64
+    assert entries == 0u64
+}
+
+test "gate G5: a shared snapshot reads inputs by id" {
+    let rt = cicatrix.engine.Runtime.new(cicatrix.engine.Options {})?
+    assert g5_fiber_ok()
+    let got = g5_run_input_by_id(mut rt)
+    close5_rt(move rt)
+    assert got == 77u64
+}
