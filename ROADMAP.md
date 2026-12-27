@@ -35,7 +35,7 @@ rows:
   - id: R21 status: done  gate: G21 deps: [R20]                   est_agent_days: 1.5  lane: cancel
   - id: R22 status: done  gate: G22 deps: [R20]                   est_agent_days: 1.5  lane: lock
   - id: R23 status: done  gate: none  deps: [R21, R22]            est_agent_days: 0.2  lane: skeleton
-  - id: R24 status: gated gate: G24 deps: [R23]                   est_agent_days: 1    lane: timing2
+  - id: R24 status: done  gate: G24 deps: [R23]                   est_agent_days: 1    lane: timing2
   - id: R25 status: todo  gate: G25 deps: [R23]                   est_agent_days: 2    lane: fuzz
   - id: R26 status: done  gate: G26 deps: [R23]                   est_agent_days: 1.5  lane: thrombin
   - id: R27 status: "blocked: clot 0.14.0 package caps [.Clock] refuses external migration-planner consumers (clot.migrate.files needs .Fs, clot.migrate.pg_enabled needs .Env)" gate: G27 deps: [R23] est_agent_days: 2 lane: interop
