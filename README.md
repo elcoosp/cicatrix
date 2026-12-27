@@ -7,7 +7,7 @@
   <p>
     <a href="LICENSE-MIT"><img src="https://img.shields.io/github/license/elcoosp/cicatrix?style=flat-square" alt="License"/></a>
     <a href="ROADMAP.md"><img src="https://img.shields.io/badge/gates-20%20passing-brightgreen?style=flat-square" alt="Gates"/></a>
-    <a href="package.blood"><img src="https://img.shields.io/badge/blood-v0.0.23%2B-e0443c?style=flat-square" alt="Blood"/></a>
+    <a href="package.blood"><img src="https://img.shields.io/badge/blood-v0.0.25%2B-e0443c?style=flat-square" alt="Blood"/></a>
     <a href="slo.toml"><img src="https://img.shields.io/badge/B1-215%20ns%2Fhit-blue?style=flat-square" alt="B1 warm hit"/></a>
   </p>
   <p>
@@ -22,7 +22,7 @@
 
 ## Quickstart
 
-Requires [Blood](https://github.com/anomalyco/blood) v0.0.23 or newer (`blood --version`).
+Requires [Blood](https://github.com/anomalyco/blood) v0.0.25 or newer (`blood --version`).
 
 ```bash
 git clone https://github.com/elcoosp/cicatrix
@@ -178,7 +178,7 @@ Budgets derived from measurement are recorded as ADRs in [docs/decisions/](docs/
 
 > [!NOTE]
 > v0.1, pre-release. Every row R0–R20 of the [roadmap](ROADMAP.md) is implemented and gated, and gates
-> G0–G20 are green on `main` under Blood v0.0.23 (`blood check` clean). macOS arm64 is the measured host.
+> G0–G20 are green on `main` under Blood v0.0.25 (`blood check` clean). macOS arm64 is the measured host.
 
 Known limits: no cross-process locking on the store, snapshot-level (not per-call) cancellation, and the
 event ring keeps only the last `event_capacity` events.
