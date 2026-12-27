@@ -50,11 +50,11 @@ pub fn cicatrix.memo.Table.put(mut t: Table, move e: Entry) {
 }
 
 pub fn cicatrix.memo.Table.take(mut t: Table, slot: cicatrix.core.Slot) -> Option<Entry> {
-    t.entries.remove(slot)
+    t.entries.shift_remove(slot)
 }
 
 pub fn cicatrix.memo.Table.drop(mut t: Table, slot: cicatrix.core.Slot) -> bool {
-    match t.entries.remove(slot) {
+    match t.entries.shift_remove(slot) {
         .Some(_) => true,
         .None => false,
     }
@@ -71,10 +71,41 @@ pub fn cicatrix.memo.Table.slots(t: Table) -> Vec<cicatrix.core.Slot> {
     out
 }
 
-/// The oldest `n` slots by eviction priority: `Low` before `Medium` before `High`, then `changed_at`.
+/// One eviction candidate with the priority key `oldest` sorts on.
+priv struct Ranked {
+    durability: cicatrix.core.Durability
+    changed_at: cicatrix.core.Stamp
+    vlen: u64
+    slot: cicatrix.core.Slot
+}
+
+/// The oldest `n` slots by eviction priority: `Low` before `Medium` before `High`, then `changed_at`,
+/// then value length, then slot identity for a deterministic tie break.
 pub fn cicatrix.memo.Table.oldest(t: Table, n: u64) -> Vec<cicatrix.core.Slot> {
-    let all: Vec<cicatrix.core.Slot> = cicatrix.memo.Table.slots(t)
-    all.slice(0u64, std.num.min(n, all.len()))
+    let ranked: Vec<cicatrix.memo.Ranked> = Vec.new<cicatrix.memo.Ranked>()
+    for k in t.entries.keys_view() {
+        if t.entries.get_view(k) is .Some(e) {
+            ranked.push(cicatrix.memo.Ranked {
+                durability: e.durability,
+                changed_at: e.changed_at,
+                vlen: e.value.len(),
+                slot: k.clone(),
+            })
+        }
+    }
+    ranked.sort_by { a, b =>
+        a.durability.cmp(b.durability)
+            .then(a.changed_at.cmp(b.changed_at))
+            .then(a.vlen.cmp(b.vlen))
+            .then(a.slot.query.cmp(b.slot.query))
+            .then(a.slot.key.cmp(b.slot.key))
+    }
+    let out: Vec<cicatrix.core.Slot> = Vec.new<cicatrix.core.Slot>()
+    let limit: u64 = std.num.min(n, ranked.len())
+    for i in 0..limit {
+        if ranked.get_view(i) is .Some(r) { out.push(r.slot.clone()) }
+    }
+    out
 }
 
 /// Drops entries until the table holds at most `cap` entries; returns how many were dropped.

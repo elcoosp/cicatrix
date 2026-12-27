@@ -12,8 +12,8 @@ Toolchain: Blood **v0.0.23** or newer. Everything below is pure Blood — no `.s
 ```yaml
 rows:
   - id: R0  status: done  gate: G0  deps: []                      est_agent_days: 0.5  lane: skeleton
-  - id: R1  status: todo  gate: G1  deps: [R0]                    est_agent_days: 2    lane: core
-  - id: R2  status: todo  gate: G2  deps: [R1]                    est_agent_days: 1.5  lane: core
+  - id: R1  status: gated gate: G1  deps: [R0]                    est_agent_days: 2    lane: core
+  - id: R2  status: gated gate: G2  deps: [R1]                    est_agent_days: 1.5  lane: core
   - id: R3  status: todo  gate: G3  deps: [R1, R2]                est_agent_days: 4    lane: engine
   - id: R4  status: todo  gate: G4  deps: [R3]                    est_agent_days: 2    lane: engine
   - id: R5  status: todo  gate: G5  deps: [R3]                    est_agent_days: 3    lane: engine
