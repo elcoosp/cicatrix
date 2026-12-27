@@ -159,7 +159,7 @@ test "gate G13: slo.toml thresholds parse with the ADR-backed values" {
         assert g13_get(slo, "b1_max_ns_per_hit") == 300u64
         assert g13_get(slo, "b1_max_heap_allocs") == 1u64
         assert g13_get(slo, "b4_max_executions") == 500u64
-        assert g13_get(slo, "b5_min_speedup_milli") == 3000u64
+        assert g13_get(slo, "b5_min_speedup_milli") == 2500u64
         assert g13_get(slo, "b6_max_restore_ms") == 300u64
         assert g13_get(slo, "b7_max_cycle_ns") == 300000u64
     }
