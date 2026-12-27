@@ -1,0 +1,196 @@
+namespace cicatrix.gates
+
+// Gate G25 — R25: coag dogfooding. `cicatrix.fuzz` drives three real `coag.campaign.Target`s
+// (equivalence, invalidation, graph stress) over the engine. The gate runs a short seeded
+// campaign per target, ratchets each against the committed reference ledger, asserts the
+// reference ledger's shape, and pins the issue #19 regression.
+
+priv fn g25_root() -> str needs { std.sys.Fs } {
+    let candidates: Vec<str> = Vec.new<str>()
+    candidates.push(".")
+    candidates.push("..")
+    candidates.push("../..")
+    for c in candidates {
+        let probe: str = std.path.join(c, "cicatrix.blood")
+        let exists: bool = try { std.sys.Fs.exists(probe)? } catch { e => { let _ = e; false } }
+        if exists { return c.clone() }
+    }
+    "."
+}
+
+priv fn g25_read(root: str, rel: str) -> str needs { std.sys.Fs } {
+    let text: str = try { std.sys.Fs.read_text(std.path.join(root, rel))? } catch { e => { let _ = e; "" } }
+    text
+}
+
+priv fn g25_run<T: coag.campaign.Target>(
+    suite: str,
+    seed: u64,
+    execs: u64,
+    workers: u64,
+    ledger: str,
+    corpus_dir: str,
+) -> coag.campaign.Run
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.tasks.Tasks }
+    fails { coag.campaign.Error } {
+    coag.campaign.run<T>(coag.campaign.Options {
+        name: suite.clone(),
+        seed: seed,
+        workers: workers,
+        max_execs: execs,
+        stop_on_failure: true,
+        corpus: coag.corpus.Options { dir: corpus_dir.clone(), max_entries: 4096u64 },
+        ledger: ledger.clone(),
+    })?
+}
+
+test "gate G25: the equivalence target passes a 512-exec seeded campaign and holds the ratchet" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("cicatrix-g25-eq")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let ledger_path: str = std.path.join(dir, "eq.jsonl")
+        let corpus_path: str = std.path.join(dir, "eq-corpus")
+        let r: coag.campaign.Run = g25_run<cicatrix.fuzz.Equivalence>("cicatrix.equivalence", 0x25E0u64, 512u64, 4u64, ledger_path.clone(), corpus_path.clone())?
+        assert r.stats.execs == 512u64
+        assert r.stats.failures == 0u64
+        assert r.stats.drifts == 0u64
+        assert r.stats.accepted > 0u64
+        assert r.ledger.verdict == "Sampled"
+        assert r.ledger.schema_version == 1u32
+        assert r.ledger.edges > 0u64
+        assert std.sys.Fs.exists(ledger_path)?
+        let root: str = g25_root()
+        let baseline: str = std.path.join(root, "ledger/cicatrix.jsonl")
+        let v: coag.report.Verdict = coag.report.ratchet_at(baseline.clone(), 0u64, ledger_path.clone(), 0u64)?
+        assert v is coag.report.Verdict.Pass
+    }
+}
+
+test "gate G25: the invalidation target passes a 128-exec seeded campaign and holds the ratchet" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("cicatrix-g25-inv")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let ledger_path: str = std.path.join(dir, "inv.jsonl")
+        let corpus_path: str = std.path.join(dir, "inv-corpus")
+        let r: coag.campaign.Run = g25_run<cicatrix.fuzz.Invalidation>("cicatrix.invalidation", 0x25E1u64, 128u64, 4u64, ledger_path.clone(), corpus_path.clone())?
+        assert r.stats.execs == 128u64
+        assert r.stats.failures == 0u64
+        assert r.stats.drifts == 0u64
+        assert r.stats.accepted > 0u64
+        assert r.ledger.verdict == "Sampled"
+        assert r.ledger.schema_version == 1u32
+        assert r.ledger.edges > 0u64
+        assert std.sys.Fs.exists(ledger_path)?
+        let root: str = g25_root()
+        let baseline: str = std.path.join(root, "ledger/cicatrix.jsonl")
+        let v: coag.report.Verdict = coag.report.ratchet_at(baseline.clone(), 1u64, ledger_path.clone(), 0u64)?
+        assert v is coag.report.Verdict.Pass
+    }
+}
+
+test "gate G25: the graph stress target passes a 128-exec seeded campaign and holds the ratchet" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemEnv, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("cicatrix-g25-stress")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let ledger_path: str = std.path.join(dir, "stress.jsonl")
+        let corpus_path: str = std.path.join(dir, "stress-corpus")
+        let r: coag.campaign.Run = g25_run<cicatrix.fuzz.Stress>("cicatrix.stress", 0x25E2u64, 128u64, 4u64, ledger_path.clone(), corpus_path.clone())?
+        assert r.stats.execs == 128u64
+        assert r.stats.failures == 0u64
+        assert r.stats.drifts == 0u64
+        assert r.stats.accepted > 0u64
+        assert r.ledger.verdict == "Sampled"
+        assert r.ledger.schema_version == 1u32
+        assert r.ledger.edges > 0u64
+        assert std.sys.Fs.exists(ledger_path)?
+        let root: str = g25_root()
+        let baseline: str = std.path.join(root, "ledger/cicatrix.jsonl")
+        let v: coag.report.Verdict = coag.report.ratchet_at(baseline.clone(), 2u64, ledger_path.clone(), 0u64)?
+        assert v is coag.report.Verdict.Pass
+    }
+}
+
+test "gate G25: the committed reference ledger holds the three schema_version 1 rows" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let root: str = g25_root()
+        let text: str = g25_read(root, "ledger/cicatrix.jsonl")
+        let rows: Vec<coag.report.Entry> = Vec.new<coag.report.Entry>()
+        for line in text.lines() {
+            let t: str = line.trim()
+            if t.len() > 0u64 {
+                let e: coag.report.Entry = std.json.decode<coag.report.Entry>(t)?
+                rows.push(e)
+            }
+        }
+        assert rows.len() == 3u64
+        let eq: u64 = 0u64
+        let inv: u64 = 0u64
+        let st: u64 = 0u64
+        let total: u64 = 0u64
+        for e in rows {
+            assert e.schema_version == 1u32
+            assert e.verdict == "Sampled"
+            assert e.execs >= 128u64
+            assert e.execs <= 4096u64
+            total = total + e.execs
+            if e.campaign == "cicatrix.equivalence" { eq = eq + 1u64 }
+            if e.campaign == "cicatrix.invalidation" { inv = inv + 1u64 }
+            if e.campaign == "cicatrix.stress" { st = st + 1u64 }
+        }
+        assert eq == 1u64
+        assert inv == 1u64
+        assert st == 1u64
+        assert total >= 512u64
+        assert total <= 4096u64
+    }
+}
+
+test "gate G25: restore after an evicting flush serves the latest value (issue #19 regression)" {
+    provide { std.sys.MemFs } {
+        let t: std.Tape = std.tape.fresh(2035u64)
+        let c: coag.campaign.Coverage = cicatrix.fuzz.fz_invalidation_trial(mut t, "/g25-issue19-2035")
+        assert c.failure is .None
+    }
+}
+
+test "gate G25: an equivalence trial is a pure function of its tape" {
+    provide { std.sys.MemFs } {
+        let a: std.Tape = std.tape.fresh(0x25A1u64)
+        let ca: coag.campaign.Coverage = cicatrix.fuzz.fz_equivalence_trial(mut a)?
+        let b: std.Tape = std.tape.fresh(0x25A1u64)
+        let cb: coag.campaign.Coverage = cicatrix.fuzz.fz_equivalence_trial(mut b)?
+        assert ca.failure is .None
+        assert cb.failure is .None
+        assert ca.edges.len() > 0u64
+        assert ca.edges.len() == cb.edges.len()
+        let same: bool = true
+        for i in 0..ca.edges.len() {
+            if ca.edges[i].slot != cb.edges[i].slot || ca.edges[i].bucket != cb.edges[i].bucket {
+                same = false
+            }
+        }
+        assert same
+    }
+}
+
+test "gate G25: the fuzz package pins coag from GitHub and the README documents the Fuzzing section" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let root: str = g25_root()
+        let manifest: str = g25_read(root, "fuzz/package.blood")
+        assert manifest.contains("https://github.com/elcoosp/coag.git")
+        assert manifest.contains("tag: \"v0.1.0\"")
+        assert !manifest.contains(".Path")
+        let lock: str = g25_read(root, "package.lock")
+        assert lock.contains("coag.campaign")
+        assert lock.contains("https://github.com/elcoosp/coag.git")
+        let readme: str = g25_read(root, "README.md")
+        assert readme.contains("## Fuzzing")
+        assert readme.contains("cicatrix.equivalence")
+        assert readme.contains("cicatrix.invalidation")
+        assert readme.contains("cicatrix.stress")
+        assert readme.contains("blood test -k 'gate G25'")
+    }
+}

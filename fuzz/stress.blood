@@ -1,0 +1,114 @@
+namespace cicatrix.fuzz
+
+// Target 3 — graph stress: large random dependency graphs (up to a couple thousand nodes), deep
+// chains and wide fan-out. Each trial evaluates the whole graph and compares every node with the
+// naive oracle, then edits an input and re-checks.
+
+/// The graph stress campaign target.
+@derive(Copy)
+pub struct Stress {}
+
+impl coag.campaign.Target for Stress {
+    fn name() -> str { "cicatrix.stress" }
+    fn run(mut tape: std.Tape, mut ctx: coag.campaign.Ctx) -> coag.campaign.Coverage {
+        let _ = ctx
+        let cov: coag.campaign.Coverage = coag.campaign.Coverage.pass()
+        provide { std.sys.MemFs } {
+            let res: Result<coag.campaign.Coverage, cicatrix.core.Error> = try {
+                Result.Ok(fz_stress_trial(mut tape)?)
+            } catch {
+                e => Result.Err(e),
+            }
+            cov = match res {
+                .Ok(c) => c,
+                .Err(e) => fz_engine_fail("stress", e),
+            }
+        }
+        cov
+    }
+}
+
+/// One stress trial: draws a shape (0 = deep chain, 1 = wide fan-out, 2 = random layered DAG), a
+/// size, and up to three input edits.
+pub fn fz_stress_trial(mut tape: std.Tape) -> coag.campaign.Coverage needs { std.sys.Fs } fails { cicatrix.core.Error } {
+    let kind: u64 = tape.uint_span(0u64, 2u64)
+    let big: bool = tape.uint_span(0u64, 7u64) == 0u64
+    let n: u64 = if kind == 2u64 {
+        if big { 256u64 + tape.uint_span(0u64, 768u64) } else { 8u64 + tape.uint_span(0u64, 95u64) }
+    } else {
+        if big { 512u64 + tape.uint_span(0u64, 1535u64) } else { 8u64 + tape.uint_span(0u64, 87u64) }
+    }
+    let dag: FzDag = fz_generate_shaped(mut tape, kind, n)
+    let inputs: Vec<u64> = Vec.filled<u64>(n, 0u64)
+    for i in 0..dag.inputs.len() {
+        let id: u64 = dag.inputs[i]
+        inputs[id] = tape.uint_span(0u64, FZ_VALUE_BOUND - 1u64)
+    }
+    let edits: u64 = tape.uint_span(1u64, 3u64)
+    let edit_ids: Vec<u64> = Vec.with_capacity<u64>(edits)
+    let edit_vals: Vec<u64> = Vec.with_capacity<u64>(edits)
+    for _e in 0..edits {
+        let pick: u64 = tape.uint_span(0u64, dag.inputs.len() - 1u64)
+        edit_ids.push(dag.inputs[pick])
+        edit_vals.push(tape.uint_span(0u64, FZ_VALUE_BOUND - 1u64))
+    }
+
+    let rt: cicatrix.engine.Runtime = cicatrix.engine.Runtime.new(cicatrix.engine.Options { event_capacity: 32u64 })?
+    defer fz_close_rt(move rt)
+    fz_declare(mut rt, cicatrix.core.Durability.Low)?
+    fz_install(mut rt, dag)?
+    fz_seed(mut rt, dag, inputs)?
+
+    match fz_check(rt, dag, inputs)? {
+        .Some(m) => return fz_mismatch_cov("stress", "cold", m),
+        .None => {},
+    }
+    for e in 0..edits {
+        let id: u64 = edit_ids[e]
+        let v: u64 = edit_vals[e]
+        inputs[id] = v
+        let _ = cicatrix.engine.Runtime.set(mut rt, fz_input_id(), cicatrix.core.Key.from_u64(id), cicatrix.core.Value.from_u64(v))?
+        match fz_check(rt, dag, inputs)? {
+            .Some(m) => return fz_mismatch_cov("stress", "after edit ${e}", m),
+            .None => {},
+        }
+    }
+    let st: cicatrix.obs.Stats = cicatrix.engine.Runtime.stats(rt)
+    coag.campaign.Coverage.hit(fz_stress_edges(kind, dag, st))
+}
+
+/// Coverage features of one stress trial: shape kind and size bucket, op/arity classes, and
+/// whether the engine executed/validated/hit entries.
+pub fn fz_stress_edges(kind: u64, dag: FzDag, st: cicatrix.obs.Stats) -> Vec<coag.corpus.EdgeBucket> {
+    let out: Vec<coag.corpus.EdgeBucket> = Vec.new<coag.corpus.EdgeBucket>()
+    let n: u64 = dag.nodes.len()
+    let size_bucket: u32 = if n < 128u64 {
+        0u32
+    } else if n < 256u64 {
+        1u32
+    } else if n < 512u64 {
+        2u32
+    } else if n < 1024u64 {
+        3u32
+    } else if n < 2048u64 {
+        4u32
+    } else {
+        5u32
+    }
+    fz_edge(mut out, (3000u64 + kind * 8u64 + size_bucket.to_u64()).to_u32(), fz_bucket(1u64))
+    if kind == 2u64 {
+        for i in 0..n {
+            let spec: FzNode = dag.nodes[i].clone()
+            if !spec.is_input {
+                let slot: u32 = (3100u64 + spec.op.to_u64() * 16u64 + spec.arity.to_u64() * 4u64).to_u32()
+                fz_edge(mut out, slot, 1u8)
+            }
+        }
+    }
+    fz_edge(mut out, 3200u32, fz_bucket(st.executions))
+    fz_edge(mut out, 3201u32, fz_bucket(st.validations))
+    if st.cutoffs > 0u64 {
+        fz_edge(mut out, 3202u32, fz_bucket(st.cutoffs))
+    }
+    out
+}

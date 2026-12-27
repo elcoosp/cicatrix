@@ -1,0 +1,111 @@
+namespace cicatrix.fuzz
+
+// Target 1 — equivalence: random DAGs (fan-in at most 3) with random edits. After every edit the
+// engine's incremental answers must equal a naive from-scratch recompute, including when an
+// early cutoff skips a recomputation whose value did not change.
+
+/// The equivalence campaign target.
+@derive(Copy)
+pub struct Equivalence {}
+
+impl coag.campaign.Target for Equivalence {
+    fn name() -> str { "cicatrix.equivalence" }
+    fn run(mut tape: std.Tape, mut ctx: coag.campaign.Ctx) -> coag.campaign.Coverage {
+        let _ = ctx
+        let cov: coag.campaign.Coverage = coag.campaign.Coverage.pass()
+        provide { std.sys.MemFs } {
+            let res: Result<coag.campaign.Coverage, cicatrix.core.Error> = try {
+                Result.Ok(fz_equivalence_trial(mut tape)?)
+            } catch {
+                e => Result.Err(e),
+            }
+            cov = match res {
+                .Ok(c) => c,
+                .Err(e) => fz_engine_fail("equivalence", e),
+            }
+        }
+        cov
+    }
+}
+
+/// One equivalence trial: draws a DAG and its edit script from the tape, then checks the engine
+/// against the oracle after every edit.
+pub fn fz_equivalence_trial(mut tape: std.Tape) -> coag.campaign.Coverage needs { std.sys.Fs } fails { cicatrix.core.Error } {
+    let n: u64 = tape.uint_span(3u64, 16u64)
+    let dag: FzDag = fz_generate(mut tape, n)
+    let inputs: Vec<u64> = Vec.filled<u64>(n, 0u64)
+    for i in 0..dag.inputs.len() {
+        let id: u64 = dag.inputs[i]
+        inputs[id] = tape.uint_span(0u64, FZ_VALUE_BOUND - 1u64)
+    }
+    let edit_count: u64 = tape.uint_span(1u64, 12u64)
+    let edit_ids: Vec<u64> = Vec.with_capacity<u64>(edit_count)
+    let edit_vals: Vec<u64> = Vec.with_capacity<u64>(edit_count)
+    for _e in 0..edit_count {
+        let pick: u64 = tape.uint_span(0u64, dag.inputs.len() - 1u64)
+        let id: u64 = dag.inputs[pick]
+        let reuse: bool = tape.bool()
+        let v: u64 = if reuse { inputs[id] } else { tape.uint_span(0u64, FZ_VALUE_BOUND - 1u64) }
+        edit_ids.push(id)
+        edit_vals.push(v)
+    }
+
+    let rt: cicatrix.engine.Runtime = cicatrix.engine.Runtime.new(cicatrix.engine.Options { event_capacity: 64u64 })?
+    defer fz_close_rt(move rt)
+    fz_declare(mut rt, cicatrix.core.Durability.Low)?
+    fz_install(mut rt, dag)?
+    fz_seed(mut rt, dag, inputs)?
+
+    match fz_check(rt, dag, inputs)? {
+        .Some(m) => return fz_mismatch_cov("equivalence", "cold", m),
+        .None => {},
+    }
+    for e in 0..edit_count {
+        let id: u64 = edit_ids[e]
+        let v: u64 = edit_vals[e]
+        inputs[id] = v
+        let _ = cicatrix.engine.Runtime.set(mut rt, fz_input_id(), cicatrix.core.Key.from_u64(id), cicatrix.core.Value.from_u64(v))?
+        match fz_check(rt, dag, inputs)? {
+            .Some(m) => return fz_mismatch_cov("equivalence", "after edit ${e}", m),
+            .None => {},
+        }
+    }
+    let st: cicatrix.obs.Stats = cicatrix.engine.Runtime.stats(rt)
+    coag.campaign.Coverage.hit(fz_equivalence_edges(dag, edit_count, st))
+}
+
+/// Turns one oracle mismatch into a typed campaign failure.
+pub fn fz_mismatch_cov(op: str, when: str, m: FzMismatch) -> coag.campaign.Coverage {
+    fz_fail(op, "incremental-vs-oracle", "${when}: node ${m.node} engine ${m.got} != oracle ${m.want}")
+}
+
+/// Coverage features of one equivalence trial: which op/arity classes appeared, how large the DAG
+/// was, how many edits ran, and whether cutoffs/validations/executions happened.
+pub fn fz_equivalence_edges(dag: FzDag, edits: u64, st: cicatrix.obs.Stats) -> Vec<coag.corpus.EdgeBucket> {
+    let out: Vec<coag.corpus.EdgeBucket> = Vec.new<coag.corpus.EdgeBucket>()
+    let n: u64 = dag.nodes.len()
+    for i in 0..n {
+        let spec: FzNode = dag.nodes[i].clone()
+        if spec.is_input {
+            fz_edge(mut out, 100u32, 1u8)
+        } else {
+            let slot: u32 = (200u64 + spec.op.to_u64() * 16u64 + spec.arity.to_u64() * 4u64).to_u32()
+            fz_edge(mut out, slot, 1u8)
+        }
+    }
+    fz_edge(mut out, (1000u64 + n).to_u32(), fz_bucket(1u64))
+    fz_edge(mut out, 1100u32, fz_bucket(edits))
+    if st.cutoffs > 0u64 {
+        fz_edge(mut out, 1200u32, 8u8)
+    }
+    if st.validations > 0u64 {
+        fz_edge(mut out, 1201u32, fz_bucket(st.validations))
+    }
+    if st.executions > 0u64 {
+        fz_edge(mut out, 1202u32, fz_bucket(st.executions))
+    }
+    if st.hits > 0u64 {
+        fz_edge(mut out, 1203u32, fz_bucket(st.hits))
+    }
+    out
+}
