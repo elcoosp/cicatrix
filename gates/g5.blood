@@ -11,7 +11,7 @@ priv fn as5_u64(v: cicatrix.core.Value, d: u64) -> u64 {
     }
 }
 
-priv fn close5_rt(move rt: cicatrix.engine.Runtime) {
+priv fn close5_rt(move rt: cicatrix.engine.Runtime) needs { std.sys.Fs } {
     let _ = try { cicatrix.engine.Runtime.close(move rt)? } catch { e => { let _ = e; 0u64 } }
 }
 
@@ -451,89 +451,107 @@ priv fn g5_run_input_by_id(mut rt: cicatrix.engine.Runtime) -> u64 {
 }
 
 test "gate G5: eight fibers requesting the same 100 slots execute 100 times" {
-    let rt = cicatrix.engine.Runtime.new(cicatrix.engine.Options {})?
-    let total = g5_run_same_slots(mut rt)
-    let execs = cicatrix.engine.Runtime.stats(rt).executions
-    close5_rt(move rt)
-    assert total == 800u64
-    assert execs == 100u64
+    provide { std.sys.MemFs } {
+        let rt = cicatrix.engine.Runtime.new(cicatrix.engine.Options {})?
+        let total = g5_run_same_slots(mut rt)
+        let execs = cicatrix.engine.Runtime.stats(rt).executions
+        close5_rt(move rt)
+        assert total == 800u64
+        assert execs == 100u64
+    }
 }
 
 test "gate G5: eight fibers on one slot compute it once" {
-    let rt = cicatrix.engine.Runtime.new(cicatrix.engine.Options {})?
-    let total = g5_run_one_slot(mut rt)
-    let execs = cicatrix.engine.Runtime.stats(rt).executions
-    close5_rt(move rt)
-    assert total == 8u64 * 42u64
-    assert execs == 1u64
+    provide { std.sys.MemFs } {
+        let rt = cicatrix.engine.Runtime.new(cicatrix.engine.Options {})?
+        let total = g5_run_one_slot(mut rt)
+        let execs = cicatrix.engine.Runtime.stats(rt).executions
+        close5_rt(move rt)
+        assert total == 8u64 * 42u64
+        assert execs == 1u64
+    }
 }
 
 test "gate G5: eight fibers on disjoint chains match the serial model" {
-    let rt = cicatrix.engine.Runtime.new(cicatrix.engine.Options {})?
-    let matched = g5_run_chains(mut rt)
-    let execs = cicatrix.engine.Runtime.stats(rt).executions
-    close5_rt(move rt)
-    assert matched
-    assert execs == 40u64
+    provide { std.sys.MemFs } {
+        let rt = cicatrix.engine.Runtime.new(cicatrix.engine.Options {})?
+        let matched = g5_run_chains(mut rt)
+        let execs = cicatrix.engine.Runtime.stats(rt).executions
+        close5_rt(move rt)
+        assert matched
+        assert execs == 40u64
+    }
 }
 
 test "gate G5: a cancelled snapshot returns Cancelled and writes no entry" {
-    let rt = cicatrix.engine.Runtime.new(cicatrix.engine.Options {})?
-    assert g5_fiber_ok()
-    let (cancelled, cancelled_err) = g5_run_cancel(mut rt)
-    let entries = cicatrix.engine.Runtime.len(rt)
-    let cancels = cicatrix.engine.Runtime.stats(rt).cancels
-    close5_rt(move rt)
-    assert cancelled
-    assert cancelled_err
-    assert entries == 1u64
-    assert cancels >= 1u64
+    provide { std.sys.MemFs } {
+        let rt = cicatrix.engine.Runtime.new(cicatrix.engine.Options {})?
+        assert g5_fiber_ok()
+        let (cancelled, cancelled_err) = g5_run_cancel(mut rt)
+        let entries = cicatrix.engine.Runtime.len(rt)
+        let cancels = cicatrix.engine.Runtime.stats(rt).cancels
+        close5_rt(move rt)
+        assert cancelled
+        assert cancelled_err
+        assert entries == 1u64
+        assert cancels >= 1u64
+    }
 }
 
 test "gate G5: is_cancelled is false before cancel and true after" {
-    let rt = cicatrix.engine.Runtime.new(cicatrix.engine.Options {})?
-    assert g5_fiber_ok()
-    let (before, after) = g5_run_iscancel(mut rt)
-    close5_rt(move rt)
-    assert before == false
-    assert after == true
+    provide { std.sys.MemFs } {
+        let rt = cicatrix.engine.Runtime.new(cicatrix.engine.Options {})?
+        assert g5_fiber_ok()
+        let (before, after) = g5_run_iscancel(mut rt)
+        close5_rt(move rt)
+        assert before == false
+        assert after == true
+    }
 }
 
 test "gate G5: a cancelled snapshot is not revived by a later set" {
-    let rt = cicatrix.engine.Runtime.new(cicatrix.engine.Options {})?
-    assert g5_fiber_ok()
-    let (old_cancelled, old_err, fresh_cancelled, fresh_val) = g5_run_not_revived(mut rt)
-    close5_rt(move rt)
-    assert old_cancelled
-    assert old_err
-    assert fresh_cancelled == false
-    assert fresh_val == 3u64
+    provide { std.sys.MemFs } {
+        let rt = cicatrix.engine.Runtime.new(cicatrix.engine.Options {})?
+        assert g5_fiber_ok()
+        let (old_cancelled, old_err, fresh_cancelled, fresh_val) = g5_run_not_revived(mut rt)
+        close5_rt(move rt)
+        assert old_cancelled
+        assert old_err
+        assert fresh_cancelled == false
+        assert fresh_val == 3u64
+    }
 }
 
 test "gate G5: a snapshot pin stays at its revision while a newer snapshot sees the edit" {
-    let rt = cicatrix.engine.Runtime.new(cicatrix.engine.Options {})?
-    assert g5_fiber_ok()
-    let (old_first, fresh_val, old_again, rev_lt) = g5_run_pin(mut rt)
-    close5_rt(move rt)
-    assert old_first == 11u64
-    assert fresh_val == 21u64
-    assert old_again == 11u64
-    assert rev_lt
+    provide { std.sys.MemFs } {
+        let rt = cicatrix.engine.Runtime.new(cicatrix.engine.Options {})?
+        assert g5_fiber_ok()
+        let (old_first, fresh_val, old_again, rev_lt) = g5_run_pin(mut rt)
+        close5_rt(move rt)
+        assert old_first == 11u64
+        assert fresh_val == 21u64
+        assert old_again == 11u64
+        assert rev_lt
+    }
 }
 
 test "gate G5: concurrent self-cycles cancel out without hanging or writing an entry" {
-    let rt = cicatrix.engine.Runtime.new(cicatrix.engine.Options {})?
-    let bad = g5_run_self(mut rt)
-    let entries = cicatrix.engine.Runtime.len(rt)
-    close5_rt(move rt)
-    assert bad == 4u64
-    assert entries == 0u64
+    provide { std.sys.MemFs } {
+        let rt = cicatrix.engine.Runtime.new(cicatrix.engine.Options {})?
+        let bad = g5_run_self(mut rt)
+        let entries = cicatrix.engine.Runtime.len(rt)
+        close5_rt(move rt)
+        assert bad == 4u64
+        assert entries == 0u64
+    }
 }
 
 test "gate G5: a shared snapshot reads inputs by id" {
-    let rt = cicatrix.engine.Runtime.new(cicatrix.engine.Options {})?
-    assert g5_fiber_ok()
-    let got = g5_run_input_by_id(mut rt)
-    close5_rt(move rt)
-    assert got == 77u64
+    provide { std.sys.MemFs } {
+        let rt = cicatrix.engine.Runtime.new(cicatrix.engine.Options {})?
+        assert g5_fiber_ok()
+        let got = g5_run_input_by_id(mut rt)
+        close5_rt(move rt)
+        assert got == 77u64
+    }
 }

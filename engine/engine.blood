@@ -792,7 +792,7 @@ priv fn fetch_shared_input(
     }
 }
 
-pub fn cicatrix.engine.Runtime.new(options: Options) -> Runtime fails { cicatrix.core.Error } {
+pub fn cicatrix.engine.Runtime.new(options: Options) -> Runtime needs { std.sys.Fs } fails { cicatrix.core.Error } {
     let epoch: u64 = options.epoch
     let loaded_entries: Vec<cicatrix.memo.Entry> = Vec.new<cicatrix.memo.Entry>()
     let loaded_entries_count: u64 = 0u64
@@ -806,6 +806,7 @@ pub fn cicatrix.engine.Runtime.new(options: Options) -> Runtime fails { cicatrix
         if epoch == 0u64 {
             epoch = cicatrix.disk.Store.epoch(store) + 1u64
         }
+        cicatrix.disk.Store.set_epoch(mut store, epoch)
         let loaded: cicatrix.disk.Loaded = cicatrix.disk.Store.load_all(store)?
         loaded_entries_count = loaded.entries.len()
         loaded_corrupt = loaded.corrupt
@@ -1080,7 +1081,7 @@ pub fn cicatrix.engine.Runtime.dot(rt: Runtime) -> str {
     cicatrix.obs.dot(entries)
 }
 
-pub fn cicatrix.engine.Runtime.flush(mut rt: Runtime) -> u64 fails { cicatrix.core.Error } {
+pub fn cicatrix.engine.Runtime.flush(mut rt: Runtime) -> u64 needs { std.sys.Fs } fails { cicatrix.core.Error } {
     let max: u64 = rt.max_entries
     if max > 0u64 {
         std.sync.Shared.with_mutex<Core, ()>(rt.core, |mut c: Core| -> () {
@@ -1141,7 +1142,7 @@ pub fn cicatrix.engine.Runtime.flush(mut rt: Runtime) -> u64 fails { cicatrix.co
     }
 }
 
-pub fn cicatrix.engine.Runtime.close(move rt: Runtime) -> u64 fails { cicatrix.core.Error } {
+pub fn cicatrix.engine.Runtime.close(move rt: Runtime) -> u64 needs { std.sys.Fs } fails { cicatrix.core.Error } {
     let flushed: Result<u64, cicatrix.core.Error> = try {
         Result.Ok(cicatrix.engine.Runtime.flush(mut rt)?)
     } catch {

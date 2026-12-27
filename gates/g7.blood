@@ -11,7 +11,7 @@ priv fn as7_u64(v: cicatrix.core.Value, d: u64) -> u64 {
     }
 }
 
-priv fn close7_rt(move rt: cicatrix.engine.Runtime) -> u64 {
+priv fn close7_rt(move rt: cicatrix.engine.Runtime) -> u64 needs { std.sys.Fs } {
     let n: u64 = try { cicatrix.engine.Runtime.close(move rt)? } catch { e => { let _ = e; 0u64 } }
     n
 }
@@ -78,7 +78,7 @@ impl cicatrix.engine.Query for G7C5 {
     }
 }
 
-priv fn g7_new(dir: str, max_entries: u64, cap: u64) -> Option<cicatrix.engine.Runtime> {
+priv fn g7_new(dir: str, max_entries: u64, cap: u64) -> Option<cicatrix.engine.Runtime> needs { std.sys.Fs } {
     let r: Option<cicatrix.engine.Runtime> = try {
         Option.Some(cicatrix.engine.Runtime.new(cicatrix.engine.Options { dir: dir.clone(), max_entries: max_entries, event_capacity: cap })?)
     } catch {
@@ -147,12 +147,12 @@ priv fn g7_get(rt: cicatrix.engine.Runtime, name: str, k: u64) -> u64 {
     }
 }
 
-priv fn g7_flush(mut rt: cicatrix.engine.Runtime) -> u64 {
+priv fn g7_flush(mut rt: cicatrix.engine.Runtime) -> u64 needs { std.sys.Fs } {
     let r: u64 = try { cicatrix.engine.Runtime.flush(mut rt)? } catch { e => { let _ = e; 9999u64 } }
     r
 }
 
-priv fn g7_basic(dir: str) -> (u64, u64, u64, u64) {
+priv fn g7_basic(dir: str) -> (u64, u64, u64, u64) needs { std.sys.Fs } {
     let rt1_opt = g7_new(dir, 0u64, 0u64)
     let .Some(rt1) = rt1_opt else { return (0u64, 0u64, 9999u64, 9999u64) }
     assert g7_input(mut rt1, "g7_in")
@@ -163,6 +163,7 @@ priv fn g7_basic(dir: str) -> (u64, u64, u64, u64) {
     let _ = close7_rt(move rt1)
     let rt2_opt = g7_new(dir, 0u64, 0u64)
     let .Some(rt2) = rt2_opt else { return (v1, 0u64, flushed, 9999u64) }
+    assert g7_input(mut rt2, "g7_in")
     assert g7_declare_q(mut rt2)
     let v2 = g7_get(rt2, "g7_q", 0u64)
     let execs = cicatrix.engine.Runtime.stats(rt2).executions
@@ -170,7 +171,7 @@ priv fn g7_basic(dir: str) -> (u64, u64, u64, u64) {
     (v1, v2, flushed, execs)
 }
 
-priv fn g7_1k(dir: str) -> (u64, u64, u64) {
+priv fn g7_1k(dir: str) -> (u64, u64, u64) needs { std.sys.Fs } {
     let rt1_opt = g7_new(dir, 0u64, 0u64)
     let .Some(rt1) = rt1_opt else { return (9999u64, 9999u64, 9999u64) }
     assert g7_input(mut rt1, "g7_in")
@@ -186,6 +187,7 @@ priv fn g7_1k(dir: str) -> (u64, u64, u64) {
     let _ = close7_rt(move rt1)
     let rt2_opt = g7_new(dir, 0u64, 0u64)
     let .Some(rt2) = rt2_opt else { return (cold, 9999u64, 9999u64) }
+    assert g7_input(mut rt2, "g7_in")
     assert g7_declare_q(mut rt2)
     let restored = cicatrix.engine.Runtime.stats(rt2).restored
     for i in 0..1000u64 {
@@ -196,7 +198,7 @@ priv fn g7_1k(dir: str) -> (u64, u64, u64) {
     (cold, warm, restored)
 }
 
-priv fn g7_edit_chain(dir: str) -> (u64, u64) {
+priv fn g7_edit_chain(dir: str) -> (u64, u64) needs { std.sys.Fs } {
     let rt1_opt = g7_new(dir, 0u64, 0u64)
     let .Some(rt1) = rt1_opt else { return (9999u64, 9999u64) }
     assert g7_input(mut rt1, "g7_chain_in")
@@ -211,6 +213,7 @@ priv fn g7_edit_chain(dir: str) -> (u64, u64) {
     let _ = close7_rt(move rt1)
     let rt2_opt = g7_new(dir, 0u64, 0u64)
     let .Some(rt2) = rt2_opt else { return (9999u64, 9999u64) }
+    assert g7_input(mut rt2, "g7_chain_in")
     assert g7_declare_chain(mut rt2)
     assert g7_set(mut rt2, q7id("g7_chain_in"), 0u64, 100u64)
     let v = g7_get(rt2, "g7_c5", 0u64)
@@ -219,7 +222,7 @@ priv fn g7_edit_chain(dir: str) -> (u64, u64) {
     (v, execs)
 }
 
-priv fn g7_cap(dir: str) -> (u64, u64) {
+priv fn g7_cap(dir: str) -> (u64, u64) needs { std.sys.Fs } {
     let rt_opt = g7_new(dir, 50u64, 0u64)
     let .Some(rt) = rt_opt else { return (9999u64, 9999u64) }
     assert g7_input(mut rt, "g7_in")
@@ -236,7 +239,7 @@ priv fn g7_cap(dir: str) -> (u64, u64) {
     (len, flushed)
 }
 
-priv fn g7_restored_events(dir: str) -> (u64, u64, u64) {
+priv fn g7_restored_events(dir: str) -> (u64, u64, u64) needs { std.sys.Fs } {
     let rt1_opt = g7_new(dir, 0u64, 0u64)
     let .Some(rt1) = rt1_opt else { return (9999u64, 9999u64, 9999u64) }
     assert g7_input(mut rt1, "g7_in")
@@ -260,7 +263,7 @@ priv fn g7_restored_events(dir: str) -> (u64, u64, u64) {
     (restored_stat, event_count, 0u64)
 }
 
-priv fn g7_epoch(dir: str) -> (u64, u64) {
+priv fn g7_epoch(dir: str) -> (u64, u64) needs { std.sys.Fs } {
     let rt1_opt = g7_new(dir, 0u64, 0u64)
     let .Some(rt1) = rt1_opt else { return (9999u64, 9999u64) }
     assert g7_input(mut rt1, "g7_in")
@@ -276,7 +279,7 @@ priv fn g7_epoch(dir: str) -> (u64, u64) {
     (e1, e2)
 }
 
-priv fn g7_close_flushes(dir: str) -> (u64, u64) {
+priv fn g7_close_flushes(dir: str) -> (u64, u64) needs { std.sys.Fs } {
     let rt1_opt = g7_new(dir, 0u64, 0u64)
     let .Some(rt1) = rt1_opt else { return (9999u64, 9999u64) }
     assert g7_input(mut rt1, "g7_in")
@@ -286,6 +289,7 @@ priv fn g7_close_flushes(dir: str) -> (u64, u64) {
     let _ = close7_rt(move rt1)
     let rt2_opt = g7_new(dir, 0u64, 0u64)
     let .Some(rt2) = rt2_opt else { return (v1, 9999u64) }
+    assert g7_input(mut rt2, "g7_in")
     assert g7_declare_q(mut rt2)
     let v2 = g7_get(rt2, "g7_q", 0u64)
     let execs = cicatrix.engine.Runtime.stats(rt2).executions
@@ -468,6 +472,7 @@ test "gate G7: a reused store keeps unrelated entries warm" {
         let _ = close7_rt(move rt1)
         let rt2_opt = g7_new(dir, 0u64, 0u64)
         let .Some(rt2) = rt2_opt else { return }
+        assert g7_input(mut rt2, "g7_in")
         assert g7_declare_q(mut rt2)
         assert g7_set(mut rt2, q7id("g7_in"), 0u64, 1000u64)
         let v0 = g7_get(rt2, "g7_q", 0u64)

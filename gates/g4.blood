@@ -11,7 +11,7 @@ priv fn as4_u64(v: cicatrix.core.Value, d: u64) -> u64 {
     }
 }
 
-priv fn close4_rt(move rt: cicatrix.engine.Runtime) {
+priv fn close4_rt(move rt: cicatrix.engine.Runtime) needs { std.sys.Fs } {
     let _ = try { cicatrix.engine.Runtime.close(move rt)? } catch { e => { let _ = e; 0u64 } }
 }
 
@@ -136,275 +136,303 @@ priv fn declare4_diamond(mut rt: cicatrix.engine.Runtime) -> () fails { cicatrix
 }
 
 test "gate G4: the diamond edit emits the exact execution, cutoff and validation sequence" {
-    let rt = cicatrix.engine.Runtime.new(cicatrix.engine.Options { event_capacity: 100u64 })?
-    defer close4_rt(move rt)
-    declare4_diamond(mut rt)?
-    let source = q4id("g4_source")
-    let _ = cicatrix.engine.Runtime.set(mut rt, source, cicatrix.core.Key.from_str("a"), cicatrix.core.Value.from_u64(10u64))?
-    let s1 = cicatrix.engine.Runtime.snapshot(rt)?
-    defer close4_snap(move s1)
-    let _ = cicatrix.engine.Snapshot.get_by(s1, q4id("g4_diag"), cicatrix.core.Key.from_str("a"))?
-    let before = cicatrix.engine.Runtime.events(rt).len()
-    let _ = cicatrix.engine.Runtime.set(mut rt, source, cicatrix.core.Key.from_str("a"), cicatrix.core.Value.from_u64(12u64))?
-    let s2 = cicatrix.engine.Runtime.snapshot(rt)?
-    defer close4_snap(move s2)
-    let _ = cicatrix.engine.Snapshot.get_by(s2, q4id("g4_diag"), cicatrix.core.Key.from_str("a"))?
-    let events = cicatrix.engine.Runtime.events(rt)
-    assert events.len() == before + 6u64
-    match events[before] {
-        .WillExecute { query, .. } => assert query.name == "g4_tokens",
-        _ => assert false,
-    }
-    match events[before + 1u64] {
-        .DidCutoff { query, .. } => assert query.name == "g4_tokens",
-        _ => assert false,
-    }
-    match events[before + 2u64] {
-        .WillExecute { query, .. } => assert query.name == "g4_doc",
-        _ => assert false,
-    }
-    match events[before + 3u64] {
-        .DidCutoff { query, .. } => assert query.name == "g4_doc",
-        _ => assert false,
-    }
-    match events[before + 4u64] {
-        .DidValidate { query, valid, .. } => {
-            assert query.name == "g4_types"
-            assert valid
-        },
-        _ => assert false,
-    }
-    match events[before + 5u64] {
-        .DidValidate { query, valid, .. } => {
-            assert query.name == "g4_diag"
-            assert valid
-        },
-        _ => assert false,
+    provide { std.sys.MemFs } {
+        let rt = cicatrix.engine.Runtime.new(cicatrix.engine.Options { event_capacity: 100u64 })?
+        defer close4_rt(move rt)
+        declare4_diamond(mut rt)?
+        let source = q4id("g4_source")
+        let _ = cicatrix.engine.Runtime.set(mut rt, source, cicatrix.core.Key.from_str("a"), cicatrix.core.Value.from_u64(10u64))?
+        let s1 = cicatrix.engine.Runtime.snapshot(rt)?
+        defer close4_snap(move s1)
+        let _ = cicatrix.engine.Snapshot.get_by(s1, q4id("g4_diag"), cicatrix.core.Key.from_str("a"))?
+        let before = cicatrix.engine.Runtime.events(rt).len()
+        let _ = cicatrix.engine.Runtime.set(mut rt, source, cicatrix.core.Key.from_str("a"), cicatrix.core.Value.from_u64(12u64))?
+        let s2 = cicatrix.engine.Runtime.snapshot(rt)?
+        defer close4_snap(move s2)
+        let _ = cicatrix.engine.Snapshot.get_by(s2, q4id("g4_diag"), cicatrix.core.Key.from_str("a"))?
+        let events = cicatrix.engine.Runtime.events(rt)
+        assert events.len() == before + 6u64
+        match events[before] {
+            .WillExecute { query, .. } => assert query.name == "g4_tokens",
+            _ => assert false,
+        }
+        match events[before + 1u64] {
+            .DidCutoff { query, .. } => assert query.name == "g4_tokens",
+            _ => assert false,
+        }
+        match events[before + 2u64] {
+            .WillExecute { query, .. } => assert query.name == "g4_doc",
+            _ => assert false,
+        }
+        match events[before + 3u64] {
+            .DidCutoff { query, .. } => assert query.name == "g4_doc",
+            _ => assert false,
+        }
+        match events[before + 4u64] {
+            .DidValidate { query, valid, .. } => {
+                assert query.name == "g4_types"
+                assert valid
+            },
+            _ => assert false,
+        }
+        match events[before + 5u64] {
+            .DidValidate { query, valid, .. } => {
+                assert query.name == "g4_diag"
+                assert valid
+            },
+            _ => assert false,
+        }
     }
 }
 
 test "gate G4: the event ring keeps only the last capacity events" {
-    let rt = cicatrix.engine.Runtime.new(cicatrix.engine.Options { event_capacity: 4u64 })?
-    defer close4_rt(move rt)
-    let input = cicatrix.engine.Runtime.input(mut rt, in4_spec("g4_in"))?
-    let _ = cicatrix.engine.Runtime.declare<G4Q1>(mut rt)?
-    let _ = cicatrix.engine.Runtime.declare<G4Q2>(mut rt)?
-    let _ = cicatrix.engine.Runtime.declare<G4Q3>(mut rt)?
-    let _ = cicatrix.engine.Runtime.declare<G4Q4>(mut rt)?
-    let _ = cicatrix.engine.Runtime.declare<G4Q5>(mut rt)?
-    let _ = cicatrix.engine.Runtime.set(mut rt, input, cicatrix.core.Key.from_str("k"), cicatrix.core.Value.from_u64(0u64))?
-    let snap = cicatrix.engine.Runtime.snapshot(rt)?
-    defer close4_snap(move snap)
-    let _ = cicatrix.engine.Snapshot.get_by(snap, q4id("g4_q5"), cicatrix.core.Key.from_str("k"))?
-    let events = cicatrix.engine.Runtime.events(rt)
-    assert events.len() == 4u64
-    match events[0u64] {
-        .DidExecute { query, .. } => assert query.name == "g4_q2",
-        _ => assert false,
-    }
-    match events[3u64] {
-        .DidExecute { query, .. } => assert query.name == "g4_q5",
-        _ => assert false,
+    provide { std.sys.MemFs } {
+        let rt = cicatrix.engine.Runtime.new(cicatrix.engine.Options { event_capacity: 4u64 })?
+        defer close4_rt(move rt)
+        let input = cicatrix.engine.Runtime.input(mut rt, in4_spec("g4_in"))?
+        let _ = cicatrix.engine.Runtime.declare<G4Q1>(mut rt)?
+        let _ = cicatrix.engine.Runtime.declare<G4Q2>(mut rt)?
+        let _ = cicatrix.engine.Runtime.declare<G4Q3>(mut rt)?
+        let _ = cicatrix.engine.Runtime.declare<G4Q4>(mut rt)?
+        let _ = cicatrix.engine.Runtime.declare<G4Q5>(mut rt)?
+        let _ = cicatrix.engine.Runtime.set(mut rt, input, cicatrix.core.Key.from_str("k"), cicatrix.core.Value.from_u64(0u64))?
+        let snap = cicatrix.engine.Runtime.snapshot(rt)?
+        defer close4_snap(move snap)
+        let _ = cicatrix.engine.Snapshot.get_by(snap, q4id("g4_q5"), cicatrix.core.Key.from_str("k"))?
+        let events = cicatrix.engine.Runtime.events(rt)
+        assert events.len() == 4u64
+        match events[0u64] {
+            .DidExecute { query, .. } => assert query.name == "g4_q2",
+            _ => assert false,
+        }
+        match events[3u64] {
+            .DidExecute { query, .. } => assert query.name == "g4_q5",
+            _ => assert false,
+        }
     }
 }
 
 test "gate G4: event capacity zero stores no events" {
-    let rt = cicatrix.engine.Runtime.new(cicatrix.engine.Options {})?
-    defer close4_rt(move rt)
-    let input = cicatrix.engine.Runtime.input(mut rt, in4_spec("g4_in"))?
-    let _ = cicatrix.engine.Runtime.declare<G4Q1>(mut rt)?
-    let _ = cicatrix.engine.Runtime.set(mut rt, input, cicatrix.core.Key.from_str("k"), cicatrix.core.Value.from_u64(0u64))?
-    let snap = cicatrix.engine.Runtime.snapshot(rt)?
-    defer close4_snap(move snap)
-    let _ = cicatrix.engine.Snapshot.get_by(snap, q4id("g4_q1"), cicatrix.core.Key.from_str("k"))?
-    assert cicatrix.engine.Runtime.events(rt).len() == 0u64
+    provide { std.sys.MemFs } {
+        let rt = cicatrix.engine.Runtime.new(cicatrix.engine.Options {})?
+        defer close4_rt(move rt)
+        let input = cicatrix.engine.Runtime.input(mut rt, in4_spec("g4_in"))?
+        let _ = cicatrix.engine.Runtime.declare<G4Q1>(mut rt)?
+        let _ = cicatrix.engine.Runtime.set(mut rt, input, cicatrix.core.Key.from_str("k"), cicatrix.core.Value.from_u64(0u64))?
+        let snap = cicatrix.engine.Runtime.snapshot(rt)?
+        defer close4_snap(move snap)
+        let _ = cicatrix.engine.Snapshot.get_by(snap, q4id("g4_q1"), cicatrix.core.Key.from_str("k"))?
+        assert cicatrix.engine.Runtime.events(rt).len() == 0u64
+    }
 }
 
 test "gate G4: counters after a cold chain run" {
-    let rt = cicatrix.engine.Runtime.new(cicatrix.engine.Options {})?
-    defer close4_rt(move rt)
-    let input = cicatrix.engine.Runtime.input(mut rt, in4_spec("g4_in"))?
-    let _ = cicatrix.engine.Runtime.declare<G4Q1>(mut rt)?
-    let _ = cicatrix.engine.Runtime.declare<G4Q2>(mut rt)?
-    let _ = cicatrix.engine.Runtime.declare<G4Q3>(mut rt)?
-    let _ = cicatrix.engine.Runtime.declare<G4Q4>(mut rt)?
-    let _ = cicatrix.engine.Runtime.declare<G4Q5>(mut rt)?
-    let _ = cicatrix.engine.Runtime.set(mut rt, input, cicatrix.core.Key.from_str("k"), cicatrix.core.Value.from_u64(0u64))?
-    let snap = cicatrix.engine.Runtime.snapshot(rt)?
-    defer close4_snap(move snap)
-    let _ = cicatrix.engine.Snapshot.get_by(snap, q4id("g4_q5"), cicatrix.core.Key.from_str("k"))?
-    let st = cicatrix.engine.Runtime.stats(rt)
-    assert st.executions == 5u64
-    assert st.misses == 5u64
-    assert st.invalidations == 5u64
-    assert st.hits == 1u64
-    assert st.validations == 0u64
-    assert st.cutoffs == 0u64
+    provide { std.sys.MemFs } {
+        let rt = cicatrix.engine.Runtime.new(cicatrix.engine.Options {})?
+        defer close4_rt(move rt)
+        let input = cicatrix.engine.Runtime.input(mut rt, in4_spec("g4_in"))?
+        let _ = cicatrix.engine.Runtime.declare<G4Q1>(mut rt)?
+        let _ = cicatrix.engine.Runtime.declare<G4Q2>(mut rt)?
+        let _ = cicatrix.engine.Runtime.declare<G4Q3>(mut rt)?
+        let _ = cicatrix.engine.Runtime.declare<G4Q4>(mut rt)?
+        let _ = cicatrix.engine.Runtime.declare<G4Q5>(mut rt)?
+        let _ = cicatrix.engine.Runtime.set(mut rt, input, cicatrix.core.Key.from_str("k"), cicatrix.core.Value.from_u64(0u64))?
+        let snap = cicatrix.engine.Runtime.snapshot(rt)?
+        defer close4_snap(move snap)
+        let _ = cicatrix.engine.Snapshot.get_by(snap, q4id("g4_q5"), cicatrix.core.Key.from_str("k"))?
+        let st = cicatrix.engine.Runtime.stats(rt)
+        assert st.executions == 5u64
+        assert st.misses == 5u64
+        assert st.invalidations == 5u64
+        assert st.hits == 1u64
+        assert st.validations == 0u64
+        assert st.cutoffs == 0u64
+    }
 }
 
 test "gate G4: counters after a warm hit run" {
-    let rt = cicatrix.engine.Runtime.new(cicatrix.engine.Options {})?
-    defer close4_rt(move rt)
-    let input = cicatrix.engine.Runtime.input(mut rt, in4_spec("g4_in"))?
-    let _ = cicatrix.engine.Runtime.declare<G4Q1>(mut rt)?
-    let _ = cicatrix.engine.Runtime.declare<G4Q2>(mut rt)?
-    let _ = cicatrix.engine.Runtime.declare<G4Q3>(mut rt)?
-    let _ = cicatrix.engine.Runtime.declare<G4Q4>(mut rt)?
-    let _ = cicatrix.engine.Runtime.declare<G4Q5>(mut rt)?
-    let _ = cicatrix.engine.Runtime.set(mut rt, input, cicatrix.core.Key.from_str("k"), cicatrix.core.Value.from_u64(0u64))?
-    let s1 = cicatrix.engine.Runtime.snapshot(rt)?
-    defer close4_snap(move s1)
-    let _ = cicatrix.engine.Snapshot.get_by(s1, q4id("g4_q5"), cicatrix.core.Key.from_str("k"))?
-    let s2 = cicatrix.engine.Runtime.snapshot(rt)?
-    defer close4_snap(move s2)
-    let _ = cicatrix.engine.Snapshot.get_by(s2, q4id("g4_q5"), cicatrix.core.Key.from_str("k"))?
-    let st = cicatrix.engine.Runtime.stats(rt)
-    assert st.executions == 5u64
-    assert st.hits == 2u64
-    assert st.misses == 5u64
+    provide { std.sys.MemFs } {
+        let rt = cicatrix.engine.Runtime.new(cicatrix.engine.Options {})?
+        defer close4_rt(move rt)
+        let input = cicatrix.engine.Runtime.input(mut rt, in4_spec("g4_in"))?
+        let _ = cicatrix.engine.Runtime.declare<G4Q1>(mut rt)?
+        let _ = cicatrix.engine.Runtime.declare<G4Q2>(mut rt)?
+        let _ = cicatrix.engine.Runtime.declare<G4Q3>(mut rt)?
+        let _ = cicatrix.engine.Runtime.declare<G4Q4>(mut rt)?
+        let _ = cicatrix.engine.Runtime.declare<G4Q5>(mut rt)?
+        let _ = cicatrix.engine.Runtime.set(mut rt, input, cicatrix.core.Key.from_str("k"), cicatrix.core.Value.from_u64(0u64))?
+        let s1 = cicatrix.engine.Runtime.snapshot(rt)?
+        defer close4_snap(move s1)
+        let _ = cicatrix.engine.Snapshot.get_by(s1, q4id("g4_q5"), cicatrix.core.Key.from_str("k"))?
+        let s2 = cicatrix.engine.Runtime.snapshot(rt)?
+        defer close4_snap(move s2)
+        let _ = cicatrix.engine.Snapshot.get_by(s2, q4id("g4_q5"), cicatrix.core.Key.from_str("k"))?
+        let st = cicatrix.engine.Runtime.stats(rt)
+        assert st.executions == 5u64
+        assert st.hits == 2u64
+        assert st.misses == 5u64
+    }
 }
 
 test "gate G4: explain reports Missing for an absent declared slot" {
-    let rt = cicatrix.engine.Runtime.new(cicatrix.engine.Options {})?
-    defer close4_rt(move rt)
-    let _ = cicatrix.engine.Runtime.input(mut rt, in4_spec("g4_two_in"))?
-    let _ = cicatrix.engine.Runtime.declare<G4Two>(mut rt)?
-    let tr = cicatrix.engine.Runtime.explain(rt, q4id("g4_two"), cicatrix.core.Key.from_str("k"))?
-    assert tr.reason == .Missing
-    assert tr.executions == 0u32
-    assert tr.deps.len() == 0u64
+    provide { std.sys.MemFs } {
+        let rt = cicatrix.engine.Runtime.new(cicatrix.engine.Options {})?
+        defer close4_rt(move rt)
+        let _ = cicatrix.engine.Runtime.input(mut rt, in4_spec("g4_two_in"))?
+        let _ = cicatrix.engine.Runtime.declare<G4Two>(mut rt)?
+        let tr = cicatrix.engine.Runtime.explain(rt, q4id("g4_two"), cicatrix.core.Key.from_str("k"))?
+        assert tr.reason == .Missing
+        assert tr.executions == 0u32
+        assert tr.deps.len() == 0u64
+    }
 }
 
 test "gate G4: explain reports Input for an input slot" {
-    let rt = cicatrix.engine.Runtime.new(cicatrix.engine.Options {})?
-    defer close4_rt(move rt)
-    let input = cicatrix.engine.Runtime.input(mut rt, in4_spec("g4_two_in"))?
-    let _ = cicatrix.engine.Runtime.set(mut rt, input, cicatrix.core.Key.from_str("k"), cicatrix.core.Value.from_u64(3u64))?
-    let tr = cicatrix.engine.Runtime.explain(rt, q4id("g4_two_in"), cicatrix.core.Key.from_str("k"))?
-    assert tr.reason == .Input
-    assert tr.executions == 1u32
+    provide { std.sys.MemFs } {
+        let rt = cicatrix.engine.Runtime.new(cicatrix.engine.Options {})?
+        defer close4_rt(move rt)
+        let input = cicatrix.engine.Runtime.input(mut rt, in4_spec("g4_two_in"))?
+        let _ = cicatrix.engine.Runtime.set(mut rt, input, cicatrix.core.Key.from_str("k"), cicatrix.core.Value.from_u64(3u64))?
+        let tr = cicatrix.engine.Runtime.explain(rt, q4id("g4_two_in"), cicatrix.core.Key.from_str("k"))?
+        assert tr.reason == .Input
+        assert tr.executions == 1u32
+    }
 }
 
 test "gate G4: explain reports Cached for a slot verified at the current revision" {
-    let rt = cicatrix.engine.Runtime.new(cicatrix.engine.Options {})?
-    defer close4_rt(move rt)
-    let input = cicatrix.engine.Runtime.input(mut rt, in4_spec("g4_two_in"))?
-    let _ = cicatrix.engine.Runtime.declare<G4Two>(mut rt)?
-    let _ = cicatrix.engine.Runtime.set(mut rt, input, cicatrix.core.Key.from_str("k"), cicatrix.core.Value.from_u64(3u64))?
-    let snap = cicatrix.engine.Runtime.snapshot(rt)?
-    defer close4_snap(move snap)
-    let _ = cicatrix.engine.Snapshot.get_by(snap, q4id("g4_two"), cicatrix.core.Key.from_str("k"))?
-    let tr = cicatrix.engine.Runtime.explain(rt, q4id("g4_two"), cicatrix.core.Key.from_str("k"))?
-    assert tr.reason == .Cached
-    assert tr.executions == 1u32
-    assert tr.deps.len() == 1u64
-    assert tr.deps[0u64].changed_since == false
+    provide { std.sys.MemFs } {
+        let rt = cicatrix.engine.Runtime.new(cicatrix.engine.Options {})?
+        defer close4_rt(move rt)
+        let input = cicatrix.engine.Runtime.input(mut rt, in4_spec("g4_two_in"))?
+        let _ = cicatrix.engine.Runtime.declare<G4Two>(mut rt)?
+        let _ = cicatrix.engine.Runtime.set(mut rt, input, cicatrix.core.Key.from_str("k"), cicatrix.core.Value.from_u64(3u64))?
+        let snap = cicatrix.engine.Runtime.snapshot(rt)?
+        defer close4_snap(move snap)
+        let _ = cicatrix.engine.Snapshot.get_by(snap, q4id("g4_two"), cicatrix.core.Key.from_str("k"))?
+        let tr = cicatrix.engine.Runtime.explain(rt, q4id("g4_two"), cicatrix.core.Key.from_str("k"))?
+        assert tr.reason == .Cached
+        assert tr.executions == 1u32
+        assert tr.deps.len() == 1u64
+        assert tr.deps[0u64].changed_since == false
+    }
 }
 
 test "gate G4: explain reports Computed for a stale verified slot" {
-    let rt = cicatrix.engine.Runtime.new(cicatrix.engine.Options {})?
-    defer close4_rt(move rt)
-    let input = cicatrix.engine.Runtime.input(mut rt, in4_spec("g4_two_in"))?
-    let other = cicatrix.engine.Runtime.input(mut rt, in4_spec("g4_other_in"))?
-    let _ = cicatrix.engine.Runtime.declare<G4Two>(mut rt)?
-    let _ = cicatrix.engine.Runtime.set(mut rt, input, cicatrix.core.Key.from_str("k"), cicatrix.core.Value.from_u64(3u64))?
-    let snap = cicatrix.engine.Runtime.snapshot(rt)?
-    defer close4_snap(move snap)
-    let _ = cicatrix.engine.Snapshot.get_by(snap, q4id("g4_two"), cicatrix.core.Key.from_str("k"))?
-    let _ = cicatrix.engine.Runtime.set(mut rt, other, cicatrix.core.Key.from_str("z"), cicatrix.core.Value.from_u64(9u64))?
-    let tr = cicatrix.engine.Runtime.explain(rt, q4id("g4_two"), cicatrix.core.Key.from_str("k"))?
-    assert tr.reason == .Computed
+    provide { std.sys.MemFs } {
+        let rt = cicatrix.engine.Runtime.new(cicatrix.engine.Options {})?
+        defer close4_rt(move rt)
+        let input = cicatrix.engine.Runtime.input(mut rt, in4_spec("g4_two_in"))?
+        let other = cicatrix.engine.Runtime.input(mut rt, in4_spec("g4_other_in"))?
+        let _ = cicatrix.engine.Runtime.declare<G4Two>(mut rt)?
+        let _ = cicatrix.engine.Runtime.set(mut rt, input, cicatrix.core.Key.from_str("k"), cicatrix.core.Value.from_u64(3u64))?
+        let snap = cicatrix.engine.Runtime.snapshot(rt)?
+        defer close4_snap(move snap)
+        let _ = cicatrix.engine.Snapshot.get_by(snap, q4id("g4_two"), cicatrix.core.Key.from_str("k"))?
+        let _ = cicatrix.engine.Runtime.set(mut rt, other, cicatrix.core.Key.from_str("z"), cicatrix.core.Value.from_u64(9u64))?
+        let tr = cicatrix.engine.Runtime.explain(rt, q4id("g4_two"), cicatrix.core.Key.from_str("k"))?
+        assert tr.reason == .Computed
+    }
 }
 
 test "gate G4: explain reports Cutoff after a cutoff recomputation" {
-    let rt = cicatrix.engine.Runtime.new(cicatrix.engine.Options {})?
-    defer close4_rt(move rt)
-    declare4_diamond(mut rt)?
-    let source = q4id("g4_source")
-    let _ = cicatrix.engine.Runtime.set(mut rt, source, cicatrix.core.Key.from_str("a"), cicatrix.core.Value.from_u64(10u64))?
-    let s1 = cicatrix.engine.Runtime.snapshot(rt)?
-    defer close4_snap(move s1)
-    let _ = cicatrix.engine.Snapshot.get_by(s1, q4id("g4_tokens"), cicatrix.core.Key.from_str("a"))?
-    let _ = cicatrix.engine.Runtime.set(mut rt, source, cicatrix.core.Key.from_str("a"), cicatrix.core.Value.from_u64(12u64))?
-    let s2 = cicatrix.engine.Runtime.snapshot(rt)?
-    defer close4_snap(move s2)
-    let _ = cicatrix.engine.Snapshot.get_by(s2, q4id("g4_tokens"), cicatrix.core.Key.from_str("a"))?
-    let tr = cicatrix.engine.Runtime.explain(rt, q4id("g4_tokens"), cicatrix.core.Key.from_str("a"))?
-    assert tr.reason == .Cutoff
-    assert tr.deps.len() == 1u64
+    provide { std.sys.MemFs } {
+        let rt = cicatrix.engine.Runtime.new(cicatrix.engine.Options {})?
+        defer close4_rt(move rt)
+        declare4_diamond(mut rt)?
+        let source = q4id("g4_source")
+        let _ = cicatrix.engine.Runtime.set(mut rt, source, cicatrix.core.Key.from_str("a"), cicatrix.core.Value.from_u64(10u64))?
+        let s1 = cicatrix.engine.Runtime.snapshot(rt)?
+        defer close4_snap(move s1)
+        let _ = cicatrix.engine.Snapshot.get_by(s1, q4id("g4_tokens"), cicatrix.core.Key.from_str("a"))?
+        let _ = cicatrix.engine.Runtime.set(mut rt, source, cicatrix.core.Key.from_str("a"), cicatrix.core.Value.from_u64(12u64))?
+        let s2 = cicatrix.engine.Runtime.snapshot(rt)?
+        defer close4_snap(move s2)
+        let _ = cicatrix.engine.Snapshot.get_by(s2, q4id("g4_tokens"), cicatrix.core.Key.from_str("a"))?
+        let tr = cicatrix.engine.Runtime.explain(rt, q4id("g4_tokens"), cicatrix.core.Key.from_str("a"))?
+        assert tr.reason == .Cutoff
+        assert tr.deps.len() == 1u64
+    }
 }
 
 test "gate G4: explain deps report changed_since after an input moved" {
-    let rt = cicatrix.engine.Runtime.new(cicatrix.engine.Options {})?
-    defer close4_rt(move rt)
-    declare4_diamond(mut rt)?
-    let source = q4id("g4_source")
-    let _ = cicatrix.engine.Runtime.set(mut rt, source, cicatrix.core.Key.from_str("a"), cicatrix.core.Value.from_u64(10u64))?
-    let s1 = cicatrix.engine.Runtime.snapshot(rt)?
-    defer close4_snap(move s1)
-    let _ = cicatrix.engine.Snapshot.get_by(s1, q4id("g4_tokens"), cicatrix.core.Key.from_str("a"))?
-    let _ = cicatrix.engine.Runtime.set(mut rt, source, cicatrix.core.Key.from_str("a"), cicatrix.core.Value.from_u64(12u64))?
-    let tr = cicatrix.engine.Runtime.explain(rt, q4id("g4_tokens"), cicatrix.core.Key.from_str("a"))?
-    assert tr.deps.len() == 1u64
-    assert tr.deps[0u64].query.name == "g4_source"
-    assert tr.deps[0u64].changed_since == true
+    provide { std.sys.MemFs } {
+        let rt = cicatrix.engine.Runtime.new(cicatrix.engine.Options {})?
+        defer close4_rt(move rt)
+        declare4_diamond(mut rt)?
+        let source = q4id("g4_source")
+        let _ = cicatrix.engine.Runtime.set(mut rt, source, cicatrix.core.Key.from_str("a"), cicatrix.core.Value.from_u64(10u64))?
+        let s1 = cicatrix.engine.Runtime.snapshot(rt)?
+        defer close4_snap(move s1)
+        let _ = cicatrix.engine.Snapshot.get_by(s1, q4id("g4_tokens"), cicatrix.core.Key.from_str("a"))?
+        let _ = cicatrix.engine.Runtime.set(mut rt, source, cicatrix.core.Key.from_str("a"), cicatrix.core.Value.from_u64(12u64))?
+        let tr = cicatrix.engine.Runtime.explain(rt, q4id("g4_tokens"), cicatrix.core.Key.from_str("a"))?
+        assert tr.deps.len() == 1u64
+        assert tr.deps[0u64].query.name == "g4_source"
+        assert tr.deps[0u64].changed_since == true
+    }
 }
 
 test "gate G4: a cycle emits the Cycle event and bumps the cycles counter" {
-    let rt = cicatrix.engine.Runtime.new(cicatrix.engine.Options { event_capacity: 16u64 })?
-    defer close4_rt(move rt)
-    let _ = cicatrix.engine.Runtime.declare<G4Self>(mut rt)?
-    let snap = cicatrix.engine.Runtime.snapshot(rt)?
-    defer close4_snap(move snap)
-    let res: Result<cicatrix.core.Value, cicatrix.core.Error> = try {
-        Result.Ok(cicatrix.engine.Snapshot.get_by(snap, q4id("g4_self"), cicatrix.core.Key.from_str("k"))?)
-    } catch {
-        e => Result.Err(e)
-    }
-    assert res.is_err()
-    assert cicatrix.engine.Runtime.stats(rt).cycles == 1u64
-    let events = cicatrix.engine.Runtime.events(rt)
-    let found: bool = false
-    for e in events {
-        match e {
-            .Cycle { query, .. } => if query.name == "g4_self" { found = true },
-            _ => {}
+    provide { std.sys.MemFs } {
+        let rt = cicatrix.engine.Runtime.new(cicatrix.engine.Options { event_capacity: 16u64 })?
+        defer close4_rt(move rt)
+        let _ = cicatrix.engine.Runtime.declare<G4Self>(mut rt)?
+        let snap = cicatrix.engine.Runtime.snapshot(rt)?
+        defer close4_snap(move snap)
+        let res: Result<cicatrix.core.Value, cicatrix.core.Error> = try {
+            Result.Ok(cicatrix.engine.Snapshot.get_by(snap, q4id("g4_self"), cicatrix.core.Key.from_str("k"))?)
+        } catch {
+            e => Result.Err(e)
         }
+        assert res.is_err()
+        assert cicatrix.engine.Runtime.stats(rt).cycles == 1u64
+        let events = cicatrix.engine.Runtime.events(rt)
+        let found: bool = false
+        for e in events {
+            match e {
+                .Cycle { query, .. } => if query.name == "g4_self" { found = true },
+                _ => {}
+            }
+        }
+        assert found
     }
-    assert found
 }
 
 test "gate G4: flush evicts past max_entries and emits DidEvict per slot" {
-    let rt = cicatrix.engine.Runtime.new(cicatrix.engine.Options { event_capacity: 64u64, max_entries: 2u64 })?
-    defer close4_rt(move rt)
-    let input = cicatrix.engine.Runtime.input(mut rt, in4_spec("g4_in"))?
-    let _ = cicatrix.engine.Runtime.declare<G4Q1>(mut rt)?
-    let _ = cicatrix.engine.Runtime.declare<G4Q2>(mut rt)?
-    let _ = cicatrix.engine.Runtime.declare<G4Q3>(mut rt)?
-    let _ = cicatrix.engine.Runtime.declare<G4Q4>(mut rt)?
-    let _ = cicatrix.engine.Runtime.declare<G4Q5>(mut rt)?
-    let _ = cicatrix.engine.Runtime.set(mut rt, input, cicatrix.core.Key.from_str("k"), cicatrix.core.Value.from_u64(0u64))?
-    let snap = cicatrix.engine.Runtime.snapshot(rt)?
-    defer close4_snap(move snap)
-    let _ = cicatrix.engine.Snapshot.get_by(snap, q4id("g4_q5"), cicatrix.core.Key.from_str("k"))?
-    let flushed = cicatrix.engine.Runtime.flush(mut rt)?
-    assert flushed == 0u64
-    assert cicatrix.engine.Runtime.len(rt) == 2u64
-    assert cicatrix.engine.Runtime.stats(rt).evictions == 4u64
-    let events = cicatrix.engine.Runtime.events(rt)
-    let evicted: u64 = 0u64
-    for e in events {
-        match e {
-            .DidEvict { .. } => evicted = evicted + 1u64,
-            _ => {}
+    provide { std.sys.MemFs } {
+        let rt = cicatrix.engine.Runtime.new(cicatrix.engine.Options { event_capacity: 64u64, max_entries: 2u64 })?
+        defer close4_rt(move rt)
+        let input = cicatrix.engine.Runtime.input(mut rt, in4_spec("g4_in"))?
+        let _ = cicatrix.engine.Runtime.declare<G4Q1>(mut rt)?
+        let _ = cicatrix.engine.Runtime.declare<G4Q2>(mut rt)?
+        let _ = cicatrix.engine.Runtime.declare<G4Q3>(mut rt)?
+        let _ = cicatrix.engine.Runtime.declare<G4Q4>(mut rt)?
+        let _ = cicatrix.engine.Runtime.declare<G4Q5>(mut rt)?
+        let _ = cicatrix.engine.Runtime.set(mut rt, input, cicatrix.core.Key.from_str("k"), cicatrix.core.Value.from_u64(0u64))?
+        let snap = cicatrix.engine.Runtime.snapshot(rt)?
+        defer close4_snap(move snap)
+        let _ = cicatrix.engine.Snapshot.get_by(snap, q4id("g4_q5"), cicatrix.core.Key.from_str("k"))?
+        let flushed = cicatrix.engine.Runtime.flush(mut rt)?
+        assert flushed == 0u64
+        assert cicatrix.engine.Runtime.len(rt) == 2u64
+        assert cicatrix.engine.Runtime.stats(rt).evictions == 4u64
+        let events = cicatrix.engine.Runtime.events(rt)
+        let evicted: u64 = 0u64
+        for e in events {
+            match e {
+                .DidEvict { .. } => evicted = evicted + 1u64,
+                _ => {}
+            }
         }
+        assert evicted == 4u64
     }
-    assert evicted == 4u64
 }
 
 test "gate G4: Runtime.dot delegates to obs.dot over the memo entries" {
-    let rt = cicatrix.engine.Runtime.new(cicatrix.engine.Options {})?
-    defer close4_rt(move rt)
-    let empty: Vec<cicatrix.memo.Entry> = Vec.new<cicatrix.memo.Entry>()
-    assert cicatrix.engine.Runtime.dot(rt) == cicatrix.obs.dot(empty)
+    provide { std.sys.MemFs } {
+        let rt = cicatrix.engine.Runtime.new(cicatrix.engine.Options {})?
+        defer close4_rt(move rt)
+        let empty: Vec<cicatrix.memo.Entry> = Vec.new<cicatrix.memo.Entry>()
+        assert cicatrix.engine.Runtime.dot(rt) == cicatrix.obs.dot(empty)
+    }
 }
