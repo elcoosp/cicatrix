@@ -582,7 +582,7 @@ pub fn cicatrix.disk.Store.gc(mut s: Store, max_entries: u64, dry_run: bool) -> 
     }
     let removed: u64 = 0u64
     let freed: u64 = 0u64
-    let cap: u64 = if max_entries == 0u64 { victims.len() } else { max_entries }
+    let cap: u64 = max_entries
     if victims.len() > cap {
         victims.sort_by { a, b => a.durability.cmp(b.durability).then(a.changed_at.cmp(b.changed_at)).then(a.path.cmp(b.path)) }
         let excess: u64 = victims.len() - cap

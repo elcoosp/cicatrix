@@ -1,0 +1,503 @@
+namespace cicatrix.gates
+
+// ---------------------------------------------------------------------------------------------
+// Helpers for gate G16 (R16: disk hardening — record fuzzing and store invariants).
+// ---------------------------------------------------------------------------------------------
+
+priv fn g16_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn g16_same_entry(a: cicatrix.memo.Entry, b: cicatrix.memo.Entry) -> bool {
+    if a.query != b.query { return false }
+    if a.key != b.key { return false }
+    if a.value_fp != b.value_fp { return false }
+    if a.changed_at != b.changed_at { return false }
+    if a.verified_at != b.verified_at { return false }
+    if a.durability != b.durability { return false }
+    if a.executions != b.executions { return false }
+    if a.dirty != b.dirty { return false }
+    if !g16_bytes_eq(a.value.view_of(), b.value.view_of()) { return false }
+    if a.deps.len() != b.deps.len() { return false }
+    for i in 0..a.deps.len() {
+        if a.deps[i].query != b.deps[i].query { return false }
+        if a.deps[i].key != b.deps[i].key { return false }
+        if a.deps[i].changed_at != b.deps[i].changed_at { return false }
+    }
+    true
+}
+
+priv fn g16_entry(
+    seed: u64,
+    move name: str,
+    version: u32,
+    value_len: u64,
+    deps_n: u64,
+    durability: cicatrix.core.Durability,
+) -> cicatrix.memo.Entry {
+    let rng: std.rand.Rng = std.rand.seeded(seed)
+    let value: Vec<u8> = Vec.with_capacity<u8>(value_len)
+    for _i in 0..value_len {
+        value.push(rng.below(256u64).to_u8())
+    }
+    let e: cicatrix.memo.Entry = cicatrix.memo.Entry.new(
+        cicatrix.core.QueryId { name: name, version: version },
+        cicatrix.core.fingerprint_str("g16-key-${seed}"),
+        value,
+        cicatrix.core.Stamp { epoch: 1u64 + rng.below(9u64), seq: rng.below(100000u64) },
+    )
+    e.verified_at = cicatrix.core.Stamp { epoch: 1u64 + rng.below(9u64), seq: rng.below(100000u64) }
+    e.durability = durability
+    e.executions = (1u64 + rng.below(1000u64)).to_u32()
+    e.dirty = false
+    for d in 0..deps_n {
+        e.deps.push(cicatrix.core.Dep {
+            query: cicatrix.core.QueryId { name: "g16_dep_${seed}_${d}", version: (1u64 + rng.below(5u64)).to_u32() },
+            key: cicatrix.core.fingerprint_str("g16-dep-${seed}-${d}"),
+            changed_at: cicatrix.core.Stamp { epoch: rng.below(20u64), seq: rng.below(100000u64) },
+        })
+    }
+    e
+}
+
+priv fn g16_durability(pick: u64) -> cicatrix.core.Durability {
+    if pick % 3u64 == 0u64 { return .Low }
+    if pick % 3u64 == 1u64 { return .Medium }
+    .High
+}
+
+priv fn g16_fixture() -> cicatrix.memo.Entry {
+    g16_entry(7u64, "g16_wide_query", 3u32, 96u64, 6u64, .High)
+}
+
+priv fn g16_resign(rec: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = rec.clone()
+    let body_end: u64 = out.len() - 32u64
+    let body: Vec<u8> = out.slice(0u64, body_end)
+    let sum: [u8; 32] = std.hash.blake3(body.view_of())
+    for i in 0..32u64 {
+        out[body_end + i] = sum[i]
+    }
+    out
+}
+
+priv fn g16_raw_exists(path: str) -> bool needs { std.sys.Fs } fails { cicatrix.core.Error } {
+    let r: Result<bool, std.sys.IoError> = try std.sys.Fs.exists(path)
+    match r {
+        .Ok(v) => v,
+        .Err(_) => fail .Io { why: "g16: exists failed" },
+    }
+}
+
+priv fn g16_raw_list(path: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } fails { cicatrix.core.Error } {
+    let r: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try std.sys.Fs.list(path)
+    match r {
+        .Ok(v) => v,
+        .Err(_) => fail .Io { why: "g16: list failed" },
+    }
+}
+
+/// Every `.entry` path under `root`, in sorted order.
+priv fn g16_entry_files(root: str) -> Vec<str> needs { std.sys.Fs } fails { cicatrix.core.Error } {
+    let out: Vec<str> = Vec.new<str>()
+    let base: str = std.path.join(root, "entries")
+    for sh in g16_raw_list(base)? {
+        if sh.kind == std.sys.FileKind.Dir {
+            let sub: str = std.path.join(base, sh.name)
+            for f in g16_raw_list(sub)? {
+                if f.name.ends_with(".entry") {
+                    out.push(std.path.join(sub, f.name))
+                }
+            }
+        }
+    }
+    out.sort()
+    out
+}
+
+priv fn g16_file_exists(path: str, files: Vec<str>) -> bool {
+    for p in files {
+        if p == path { return true }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------------------------
+// Record codec fuzzing.
+// ---------------------------------------------------------------------------------------------
+
+test "gate G16: random-byte records of every length 0..=512 never trap and decode None" {
+    let rng: std.rand.Rng = std.rand.seeded(161616u64)
+    let all_none: bool = true
+    for len in 0..=512u64 {
+        let bytes: Vec<u8> = Vec.with_capacity<u8>(len)
+        for _i in 0..len {
+            bytes.push(rng.below(256u64).to_u8())
+        }
+        if (cicatrix.disk.decode_record(bytes.view_of())).is_some() { all_none = false }
+        if cicatrix.disk.classify_record(bytes.view_of()) == cicatrix.disk.RecordClass.Valid { all_none = false }
+    }
+    assert all_none
+}
+
+test "gate G16: random bytes with the CIC1 magic still fail the trailer check" {
+    let rng: std.rand.Rng = std.rand.seeded(424242u64)
+    let all_none: bool = true
+    for trial in 0..128u64 {
+        let len: u64 = 8u64 + rng.below(300u64)
+        let bytes: Vec<u8> = Vec.with_capacity<u8>(len)
+        for _i in 0..len {
+            bytes.push(rng.below(256u64).to_u8())
+        }
+        bytes[0u64] = 67u8
+        bytes[1u64] = 73u8
+        bytes[2u64] = 67u8
+        bytes[3u64] = 49u8
+        bytes[4u64] = cicatrix.FORMAT.to_u8()
+        if (cicatrix.disk.decode_record(bytes.view_of())).is_some() { all_none = false }
+    }
+    assert all_none
+}
+
+test "gate G16: every proper prefix of a valid record is rejected" {
+    let rec: Vec<u8> = cicatrix.disk.encode_record(g16_fixture())
+    let all_rejected: bool = true
+    for n in 0..rec.len() {
+        let cut: Vec<u8> = rec.slice(0u64, n)
+        if (cicatrix.disk.decode_record(cut.view_of())).is_some() { all_rejected = false }
+    }
+    assert all_rejected
+}
+
+test "gate G16: one flipped byte at 64 sampled positions is rejected, covering header, lengths, deps and trailer" {
+    let rec: Vec<u8> = cicatrix.disk.encode_record(g16_fixture())
+    let len: u64 = rec.len()
+    let all_rejected: bool = true
+    for i in 0..64u64 {
+        let pos: u64 = (i * (len - 1u64)) / 63u64
+        let copy: Vec<u8> = rec.clone()
+        copy[pos] = copy[pos] ^ 1u8
+        if (cicatrix.disk.decode_record(copy.view_of())).is_some() { all_rejected = false }
+    }
+    assert all_rejected
+}
+
+test "gate G16: a mutated header, length or dependency count fails even after re-signing the trailer" {
+    let fx: cicatrix.memo.Entry = g16_fixture()
+    let rec: Vec<u8> = cicatrix.disk.encode_record(fx)
+    let value_len_at: u64 = 4u64 + 4u64 + 2u64 + fx.query.name.len() + 4u64 + 32u64 + 32u64 + 8u64 + 8u64 + 8u64 + 8u64
+    let dep_count_at: u64 = value_len_at + 8u64 + fx.value.len() + 1u64 + 4u64
+
+    let bad_format: Vec<u8> = rec.clone()
+    bad_format.put_u32_le(4u64, cicatrix.FORMAT + 1u32)
+    let r1: Vec<u8> = g16_resign(bad_format)
+    assert cicatrix.disk.decode_record(r1.view_of()).is_none()
+    assert cicatrix.disk.classify_record(r1.view_of()) == cicatrix.disk.RecordClass.Corrupt
+
+    let bad_name_len: Vec<u8> = rec.clone()
+    bad_name_len[8u64] = 255u8
+    bad_name_len[9u64] = 255u8
+    let r2: Vec<u8> = g16_resign(bad_name_len)
+    assert cicatrix.disk.decode_record(r2.view_of()).is_none()
+
+    let bad_value_len: Vec<u8> = rec.clone()
+    for i in 0..8u64 {
+        bad_value_len[value_len_at + i] = 255u8
+    }
+    let r3: Vec<u8> = g16_resign(bad_value_len)
+    assert cicatrix.disk.decode_record(r3.view_of()).is_none()
+
+    let bad_dep_count: Vec<u8> = rec.clone()
+    bad_dep_count.put_u32_le(dep_count_at, 4294967295u32)
+    let r4: Vec<u8> = g16_resign(bad_dep_count)
+    assert cicatrix.disk.decode_record(r4.view_of()).is_none()
+
+    let bad_trailer: Vec<u8> = rec.clone()
+    bad_trailer[bad_trailer.len() - 1u64] = bad_trailer[bad_trailer.len() - 1u64] ^ 1u8
+    assert cicatrix.disk.decode_record(bad_trailer.view_of()).is_none()
+}
+
+test "gate G16: decode(encode(e)) == e over generated entries with 0..=64 deps" {
+    let all_ok: bool = true
+    for deps_n in 0..=64u64 {
+        let e: cicatrix.memo.Entry = g16_entry(1000u64 + deps_n, "g16_deps_${deps_n}", 2u32, 17u64, deps_n, .Medium)
+        let rec: Vec<u8> = cicatrix.disk.encode_record(e)
+        match cicatrix.disk.decode_record(rec.view_of()) {
+            .Some(got) => {
+                if !g16_same_entry(e, got) { all_ok = false }
+            }
+            .None => all_ok = false,
+        }
+    }
+    assert all_ok
+}
+
+test "gate G16: decode(encode(e)) == e over generated entries with 0..=4 KiB values" {
+    let all_ok: bool = true
+    let sizes: Vec<u64> = Vec.new<u64>()
+    sizes.push(0u64)
+    sizes.push(1u64)
+    sizes.push(2u64)
+    sizes.push(7u64)
+    sizes.push(31u64)
+    sizes.push(64u64)
+    sizes.push(255u64)
+    sizes.push(512u64)
+    sizes.push(1023u64)
+    sizes.push(1024u64)
+    sizes.push(2048u64)
+    sizes.push(4095u64)
+    sizes.push(4096u64)
+    for vlen in sizes {
+        let e: cicatrix.memo.Entry = g16_entry(2000u64 + vlen, "g16_value", 1u32, vlen, 2u64, .Low)
+        let rec: Vec<u8> = cicatrix.disk.encode_record(e)
+        match cicatrix.disk.decode_record(rec.view_of()) {
+            .Some(got) => {
+                if !g16_same_entry(e, got) { all_ok = false }
+                if got.value.len() != vlen { all_ok = false }
+            }
+            .None => all_ok = false,
+        }
+    }
+    assert all_ok
+}
+
+test "gate G16: decode(encode(e)) == e recovers every durability and empty or long query names" {
+    let all_ok: bool = true
+    for pick in 0..3u64 {
+        let e: cicatrix.memo.Entry = g16_entry(3000u64 + pick, "g16_dur", 1u32, 8u64, 1u64, g16_durability(pick))
+        match cicatrix.disk.decode_record(cicatrix.disk.encode_record(e).view_of()) {
+            .Some(got) => {
+                if !g16_same_entry(e, got) { all_ok = false }
+            }
+            .None => all_ok = false,
+        }
+    }
+    let empty: cicatrix.memo.Entry = g16_entry(3100u64, "", 1u32, 0u64, 0u64, .Medium)
+    match cicatrix.disk.decode_record(cicatrix.disk.encode_record(empty).view_of()) {
+        .Some(got) => {
+            if got.query.name.len() != 0u64 { all_ok = false }
+            if !g16_same_entry(empty, got) { all_ok = false }
+        }
+        .None => all_ok = false,
+    }
+    let long_name: str = std.text.with_capacity(300u64)
+    for i in 0..300u64 {
+        long_name.push("abcdefghijklmnopqrstuvwxyz"[i % 26u64 .. i % 26u64 + 1u64])
+    }
+    let longe: cicatrix.memo.Entry = g16_entry(3200u64, long_name, 7u32, 5u64, 3u64, .High)
+    match cicatrix.disk.decode_record(cicatrix.disk.encode_record(longe).view_of()) {
+        .Some(got) => {
+            if got.query.name.len() != 300u64 { all_ok = false }
+            if !g16_same_entry(longe, got) { all_ok = false }
+        }
+        .None => all_ok = false,
+    }
+    assert all_ok
+}
+
+test "gate G16: re-encoding generated entries reproduces the exact record bytes" {
+    let all_ok: bool = true
+    for seed in 0..16u64 {
+        let e: cicatrix.memo.Entry = g16_entry(4000u64 + seed, "g16_reenc_${seed % 5u64}", 2u32, seed * 37u64, seed % 9u64, g16_durability(seed))
+        let rec: Vec<u8> = cicatrix.disk.encode_record(e)
+        match cicatrix.disk.decode_record(rec.view_of()) {
+            .Some(got) => {
+                let again: Vec<u8> = cicatrix.disk.encode_record(got)
+                if !g16_bytes_eq(rec.view_of(), again.view_of()) { all_ok = false }
+            }
+            .None => all_ok = false,
+        }
+    }
+    assert all_ok
+}
+
+test "gate G16: valid records classify Valid at every generated shape" {
+    let all_ok: bool = true
+    for seed in 0..12u64 {
+        let e: cicatrix.memo.Entry = g16_entry(5000u64 + seed, "g16_class_${seed}", 1u32, seed * 19u64, seed, g16_durability(seed))
+        let rec: Vec<u8> = cicatrix.disk.encode_record(e)
+        if cicatrix.disk.classify_record(rec.view_of()) != cicatrix.disk.RecordClass.Valid { all_ok = false }
+    }
+    assert all_ok
+}
+
+// ---------------------------------------------------------------------------------------------
+// Store invariants.
+// ---------------------------------------------------------------------------------------------
+
+test "gate G16: put does not leave a tmp/ file behind" {
+    provide { std.sys.MemFs } {
+        let s: cicatrix.disk.Store = cicatrix.disk.Store.open(cicatrix.disk.Options { dir: "/g16-tmp" })?
+        for i in 0..5u64 {
+            let e: cicatrix.memo.Entry = g16_entry(6000u64 + i, "g16_tmp_${i}", 1u32, 12u64, 1u64, .Low)
+            cicatrix.disk.Store.put(mut s, e)?
+            assert g16_raw_list("/g16-tmp/tmp")?.len() == 0u64
+        }
+        assert cicatrix.disk.Store.count(s) == 5u64
+    }
+}
+
+test "gate G16: put is idempotent and a repeated record gives one entry and one file" {
+    provide { std.sys.MemFs } {
+        let s: cicatrix.disk.Store = cicatrix.disk.Store.open(cicatrix.disk.Options { dir: "/g16-idem" })?
+        let e: cicatrix.memo.Entry = g16_entry(6100u64, "g16_idem", 1u32, 24u64, 2u64, .High)
+        cicatrix.disk.Store.put(mut s, e)?
+        cicatrix.disk.Store.put(mut s, e)?
+        let loaded: cicatrix.disk.Loaded = cicatrix.disk.Store.load_all(s)?
+        assert cicatrix.disk.Store.count(s) == 1u64
+        assert loaded.entries.len() == 1u64
+        assert g16_entry_files("/g16-idem")?.len() == 1u64
+        assert g16_raw_list("/g16-idem/tmp")?.len() == 0u64
+    }
+}
+
+test "gate G16: remove then put works and restores the entry" {
+    provide { std.sys.MemFs } {
+        let s: cicatrix.disk.Store = cicatrix.disk.Store.open(cicatrix.disk.Options { dir: "/g16-remove" })?
+        let e: cicatrix.memo.Entry = g16_entry(6200u64, "g16_remove", 1u32, 16u64, 1u64, .Medium)
+        let slot: cicatrix.core.Slot = cicatrix.memo.Entry.slot(e)
+        cicatrix.disk.Store.put(mut s, e)?
+        assert cicatrix.disk.Store.remove(mut s, slot)?
+        assert cicatrix.disk.Store.count(s) == 0u64
+        assert (cicatrix.disk.Store.get(s, slot)?).is_none()
+        cicatrix.disk.Store.put(mut s, e)?
+        assert cicatrix.disk.Store.count(s) == 1u64
+        match cicatrix.disk.Store.get(s, slot)? {
+            .Some(got) => assert g16_same_entry(e, got),
+            .None => assert false,
+        }
+    }
+}
+
+test "gate G16: load_all counts equal Store.count and no duplicate digest is present" {
+    provide { std.sys.MemFs } {
+        let s: cicatrix.disk.Store = cicatrix.disk.Store.open(cicatrix.disk.Options { dir: "/g16-count" })?
+        for i in 0..8u64 {
+            let e: cicatrix.memo.Entry = g16_entry(6300u64 + i, "g16_count_${i}", 1u32, 20u64, i, g16_durability(i))
+            cicatrix.disk.Store.put(mut s, e)?
+        }
+        let loaded: cicatrix.disk.Loaded = cicatrix.disk.Store.load_all(s)?
+        assert loaded.entries.len() == cicatrix.disk.Store.count(s)
+        assert loaded.entries.len() == 8u64
+        assert loaded.corrupt == 0u64
+        assert loaded.skipped == 0u64
+        let seen: Set<str> = Set.new<str>()
+        let unique: bool = true
+        for e in loaded.entries {
+            let slot: cicatrix.core.Slot = cicatrix.memo.Entry.slot(e)
+            let path: str = cicatrix.disk.Store.path_of(s, slot)
+            let leaf: str = path[path.len() - 38u64 .. path.len() - 6u64].clone()
+            if seen.contains(leaf) { unique = false }
+            seen.insert(leaf)
+        }
+        assert unique
+        assert seen.len() == 8u64
+        assert g16_entry_files("/g16-count")?.len() == 8u64
+    }
+}
+
+test "gate G16: gc is deterministic across two fresh handles" {
+    provide { std.sys.MemFs } {
+        let seed: cicatrix.disk.Store = cicatrix.disk.Store.open(cicatrix.disk.Options { dir: "/g16-gc-det" })?
+        for i in 0..6u64 {
+            let e: cicatrix.memo.Entry = g16_entry(6400u64 + i, "g16_gc_${i}", 1u32, 10u64, 0u64, g16_durability(i))
+            cicatrix.disk.Store.put(mut seed, e)?
+        }
+        let a: cicatrix.disk.Store = cicatrix.disk.Store.open(cicatrix.disk.Options { dir: "/g16-gc-det" })?
+        let b: cicatrix.disk.Store = cicatrix.disk.Store.open(cicatrix.disk.Options { dir: "/g16-gc-det" })?
+        let ra: cicatrix.disk.GcReport = cicatrix.disk.Store.gc(mut a, 2u64, true)?
+        let rb: cicatrix.disk.GcReport = cicatrix.disk.Store.gc(mut b, 2u64, true)?
+        assert ra.removed == rb.removed
+        assert ra.bytes == rb.bytes
+        assert ra.removed == 4u64
+        let c: cicatrix.disk.Store = cicatrix.disk.Store.open(cicatrix.disk.Options { dir: "/g16-gc-det" })?
+        let rc: cicatrix.disk.GcReport = cicatrix.disk.Store.gc(mut c, 2u64, true)?
+        assert rc.removed == ra.removed
+        assert rc.bytes == ra.bytes
+    }
+}
+
+test "gate G16: gc dry_run leaves every file in place" {
+    provide { std.sys.MemFs } {
+        let s: cicatrix.disk.Store = cicatrix.disk.Store.open(cicatrix.disk.Options { dir: "/g16-gc-dry" })?
+        for i in 0..5u64 {
+            let e: cicatrix.memo.Entry = g16_entry(6500u64 + i, "g16_dry_${i}", 1u32, 10u64, 0u64, g16_durability(i))
+            cicatrix.disk.Store.put(mut s, e)?
+        }
+        let before: Vec<str> = g16_entry_files("/g16-gc-dry")?
+        let report: cicatrix.disk.GcReport = cicatrix.disk.Store.gc(mut s, 1u64, true)?
+        assert report.removed == 4u64
+        assert report.bytes > 0u64
+        assert report.dry_run == true
+        let after: Vec<str> = g16_entry_files("/g16-gc-dry")?
+        assert after.len() == before.len()
+        assert after.len() == 5u64
+        for p in before {
+            assert g16_file_exists(p, after)
+        }
+        assert cicatrix.disk.Store.count(s) == 5u64
+        assert cicatrix.disk.Store.verify(s)?.ok == 5u64
+    }
+}
+
+test "gate G16: gc(0) empties the store" {
+    provide { std.sys.MemFs } {
+        let s: cicatrix.disk.Store = cicatrix.disk.Store.open(cicatrix.disk.Options { dir: "/g16-gc-zero" })?
+        for i in 0..4u64 {
+            let e: cicatrix.memo.Entry = g16_entry(6600u64 + i, "g16_zero_${i}", 1u32, 10u64, 0u64, .High)
+            cicatrix.disk.Store.put(mut s, e)?
+        }
+        let report: cicatrix.disk.GcReport = cicatrix.disk.Store.gc(mut s, 0u64, false)?
+        assert report.removed == 4u64
+        assert report.bytes > 0u64
+        assert cicatrix.disk.Store.count(s) == 0u64
+        assert g16_entry_files("/g16-gc-zero")?.len() == 0u64
+        let loaded: cicatrix.disk.Loaded = cicatrix.disk.Store.load_all(s)?
+        assert loaded.entries.len() == 0u64
+    }
+}
+
+test "gate G16: manifest epoch transitions survive reopen" {
+    provide { std.sys.MemFs } {
+        let first: cicatrix.disk.Store = cicatrix.disk.Store.open(cicatrix.disk.Options { dir: "/g16-epoch" })?
+        assert cicatrix.disk.Store.epoch(first) == 0u64
+        let e0: cicatrix.memo.Entry = g16_entry(6700u64, "g16_epoch_0", 1u32, 8u64, 0u64, .Low)
+        cicatrix.disk.Store.put(mut first, e0)?
+        let reopened: cicatrix.disk.Store = cicatrix.disk.Store.open(cicatrix.disk.Options { dir: "/g16-epoch" })?
+        assert cicatrix.disk.Store.epoch(reopened) == 0u64
+        cicatrix.disk.Store.set_epoch(mut first, 17u64)
+        let e1: cicatrix.memo.Entry = g16_entry(6701u64, "g16_epoch_1", 1u32, 8u64, 0u64, .Low)
+        cicatrix.disk.Store.put(mut first, e1)?
+        let third: cicatrix.disk.Store = cicatrix.disk.Store.open(cicatrix.disk.Options { dir: "/g16-epoch" })?
+        assert cicatrix.disk.Store.epoch(third) == 17u64
+        assert cicatrix.disk.Store.count(third) == 2u64
+        let loaded: cicatrix.disk.Loaded = cicatrix.disk.Store.load_all(third)?
+        assert loaded.epoch == 17u64
+        assert loaded.entries.len() == 2u64
+    }
+}
+
+test "gate G16: replace is atomic and leaves no tmp file while keeping one digest file" {
+    provide { std.sys.MemFs } {
+        let s: cicatrix.disk.Store = cicatrix.disk.Store.open(cicatrix.disk.Options { dir: "/g16-replace" })?
+        let a: cicatrix.memo.Entry = g16_entry(6800u64, "g16_replace", 1u32, 8u64, 0u64, .Low)
+        cicatrix.disk.Store.put(mut s, a)?
+        let slot: cicatrix.core.Slot = cicatrix.memo.Entry.slot(a)
+        let path: str = cicatrix.disk.Store.path_of(s, slot)
+        let b: cicatrix.memo.Entry = g16_entry(6800u64, "g16_replace", 1u32, 40u64, 2u64, .High)
+        cicatrix.disk.Store.put(mut s, b)?
+        assert g16_raw_list("/g16-replace/tmp")?.len() == 0u64
+        assert g16_entry_files("/g16-replace")?.len() == 1u64
+        assert g16_raw_exists(path)?
+        assert cicatrix.disk.Store.count(s) == 1u64
+        match cicatrix.disk.Store.get(s, slot)? {
+            .Some(got) => assert g16_same_entry(b, got),
+            .None => assert false,
+        }
+    }
+}

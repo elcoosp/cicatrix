@@ -27,7 +27,7 @@ rows:
   - id: R13 status: done  gate: G13 deps: [R10]                   est_agent_days: 3    lane: perf
   - id: R14 status: todo  gate: G14 deps: [R13]                   est_agent_days: 3    lane: hardening
   - id: R15 status: todo  gate: G15 deps: [R13]                   est_agent_days: 1    lane: docs
-  - id: R16 status: todo  gate: G16 deps: [R13]                   est_agent_days: 2    lane: disk-hardening
+  - id: R16 status: gated gate: G16 deps: [R13]                   est_agent_days: 2    lane: disk-hardening
 ```
 
 Status vocabulary: `todo` → `active` → `gated` (gate green, waiting on review) → `done`; `blocked: <reason>`
