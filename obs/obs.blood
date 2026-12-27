@@ -61,14 +61,174 @@ pub fn cicatrix.obs.Stats.new() -> Stats {
     }
 }
 
-/// One human-readable line per event, prefixed by its kind (`exec`, `validate`, `cutoff`, ...).
-pub fn cicatrix.obs.render_event(e: Event) -> str { "" }
+/// The first 8 lowercase hex characters of a fingerprint (the `key8` of the rendering contract).
+pub fn cicatrix.obs.hex8(fp: cicatrix.core.Fingerprint) -> str {
+    let out: str = ""
+    for i in 0..4u64 {
+        let b: u8 = fp.bytes[i]
+        cicatrix.obs.push_nibble(mut out, b >> 4u8)
+        cicatrix.obs.push_nibble(mut out, b & 0x0fu8)
+    }
+    out
+}
 
-/// The multi-line rendering of a trace: header, reason, then one indented line per dependency.
-pub fn cicatrix.obs.render_trace(t: Trace) -> str { "" }
+priv fn cicatrix.obs.push_nibble(mut out: str, n: u8) {
+    if n < 10u8 {
+        out.push_byte((48u8 + n) & 127u8)
+    } else {
+        out.push_byte((87u8 + n) & 127u8)
+    }
+}
+
+priv fn cicatrix.obs.bool_text(b: bool) -> str {
+    if b { "true" } else { "false" }
+}
+
+priv fn cicatrix.obs.reason_name(r: Reason) -> str {
+    match r {
+        .Cached => "cached"
+        .Computed => "computed"
+        .Cutoff => "cutoff"
+        .Invalidated => "invalidated"
+        .Input => "input"
+        .Missing => "missing"
+    }
+}
+
+priv fn cicatrix.obs.durability_name(d: cicatrix.core.Durability) -> str {
+    match d {
+        .Low => "low"
+        .Medium => "medium"
+        .High => "high"
+    }
+}
+
+/// One human-readable line per event, prefixed by its kind (`exec`, `validate`, `cutoff`, ...).
+pub fn cicatrix.obs.render_event(e: Event) -> str {
+    match e {
+        .WillExecute { query, key } => {
+            let k: str = cicatrix.obs.hex8(key)
+            "will ${query.name}#${query.version} $k"
+        }
+        .DidValidate { query, key, valid, at } => {
+            let k: str = cicatrix.obs.hex8(key)
+            let v: str = cicatrix.obs.bool_text(valid)
+            "validate ${query.name}#${query.version} $k valid=$v at=${at.epoch}.${at.seq}"
+        }
+        .DidExecute { query, key, changed, nanos, at } => {
+            let k: str = cicatrix.obs.hex8(key)
+            let c: str = cicatrix.obs.bool_text(changed)
+            "exec ${query.name}#${query.version} $k changed=$c nanos=$nanos at=${at.epoch}.${at.seq}"
+        }
+        .DidCutoff { query, key, at } => {
+            let k: str = cicatrix.obs.hex8(key)
+            "cutoff ${query.name}#${query.version} $k at=${at.epoch}.${at.seq}"
+        }
+        .DidCancel { query, key } => {
+            let k: str = cicatrix.obs.hex8(key)
+            "cancel ${query.name}#${query.version} $k"
+        }
+        .Cycle { query, key } => {
+            let k: str = cicatrix.obs.hex8(key)
+            "cycle ${query.name}#${query.version} $k"
+        }
+        .DidEvict { query, key } => {
+            let k: str = cicatrix.obs.hex8(key)
+            "evict ${query.name}#${query.version} $k"
+        }
+        .Restored { entries, corrupt, skipped } => {
+            "restored entries=$entries corrupt=$corrupt skipped=$skipped"
+        }
+    }
+}
+
+priv fn cicatrix.obs.push_counter(mut out: str, name: str, value: u64, last: bool) {
+    out.push(name)
+    out.push(" ")
+    std.text.push_u64(mut out, value)
+    if !last { out.push("\n") }
+}
 
 /// The multi-line rendering of the counters, one `name value` pair per line.
-pub fn cicatrix.obs.render_stats(s: Stats) -> str { "" }
+pub fn cicatrix.obs.render_stats(s: Stats) -> str {
+    let out: str = ""
+    cicatrix.obs.push_counter(mut out, "hits", s.hits, false)
+    cicatrix.obs.push_counter(mut out, "misses", s.misses, false)
+    cicatrix.obs.push_counter(mut out, "validations", s.validations, false)
+    cicatrix.obs.push_counter(mut out, "executions", s.executions, false)
+    cicatrix.obs.push_counter(mut out, "cutoffs", s.cutoffs, false)
+    cicatrix.obs.push_counter(mut out, "cancels", s.cancels, false)
+    cicatrix.obs.push_counter(mut out, "evictions", s.evictions, false)
+    cicatrix.obs.push_counter(mut out, "restored", s.restored, false)
+    cicatrix.obs.push_counter(mut out, "invalidations", s.invalidations, false)
+    cicatrix.obs.push_counter(mut out, "cycles", s.cycles, true)
+    out
+}
+
+/// The multi-line rendering of a trace: header, reason, then one indented line per dependency.
+pub fn cicatrix.obs.render_trace(t: Trace) -> str {
+    let out: str = ""
+    let k: str = cicatrix.obs.hex8(t.key)
+    let vf: str = cicatrix.obs.hex8(t.value_fp)
+    let dur: str = cicatrix.obs.durability_name(t.durability)
+    out.push("${t.query.name}#${t.query.version} $k value_fp=$vf changed_at=${t.changed_at.epoch}.${t.changed_at.seq} verified_at=${t.verified_at.epoch}.${t.verified_at.seq} durability=$dur executions=${t.executions}")
+    out.push("\nreason ")
+    out.push(cicatrix.obs.reason_name(t.reason))
+    for d in t.deps {
+        let dk: str = cicatrix.obs.hex8(d.key)
+        let changed: str = cicatrix.obs.bool_text(d.changed_since)
+        out.push("\n  dep ${d.query.name}#${d.query.version} $dk at=${d.changed_at.epoch}.${d.changed_at.seq} changed=$changed")
+    }
+    out
+}
+
+priv fn cicatrix.obs.dot_escape(s: str) -> str {
+    let a: str = s.replace("\\", "\\\\")
+    let b: str = a.replace("\"", "\\\"")
+    b.replace("\n", "\\n")
+}
+
+priv fn cicatrix.obs.cmp_dep(a: cicatrix.core.Dep, b: cicatrix.core.Dep) -> std.Ordering {
+    let n: std.Ordering = std.text.cmp(a.query.name, b.query.name)
+    if n != .Equal { return n }
+    if a.query.version < b.query.version { return .Less }
+    if a.query.version > b.query.version { return .Greater }
+    if a.key < b.key { return .Less }
+    if a.key > b.key { return .Greater }
+    .Equal
+}
+
+priv fn cicatrix.obs.cmp_entry(a: cicatrix.memo.Entry, b: cicatrix.memo.Entry) -> std.Ordering {
+    let n: std.Ordering = std.text.cmp(a.query.name, b.query.name)
+    if n != .Equal { return n }
+    if a.query.version < b.query.version { return .Less }
+    if a.query.version > b.query.version { return .Greater }
+    if a.key < b.key { return .Less }
+    if a.key > b.key { return .Greater }
+    .Equal
+}
 
 /// The dependency graph in Graphviz DOT, one node per `(query, key)` and one edge per dependency.
-pub fn cicatrix.obs.dot(entries: Vec<cicatrix.memo.Entry>) -> str { "" }
+pub fn cicatrix.obs.dot(entries: Vec<cicatrix.memo.Entry>) -> str {
+    let sorted: Vec<cicatrix.memo.Entry> = entries.clone()
+    sorted.sort_by { (a, b) -> std.Ordering => cicatrix.obs.cmp_entry(a, b) }
+    let out: str = "digraph cicatrix {\n"
+    for e in sorted {
+        let q: str = cicatrix.obs.dot_escape("${e.query.name}#${e.query.version}")
+        let k: str = cicatrix.obs.hex8(e.key)
+        out.push("  \"$q:$k\" [label=\"$q\\n$k\"];\n")
+    }
+    for e in sorted {
+        let q: str = cicatrix.obs.dot_escape("${e.query.name}#${e.query.version}")
+        let k: str = cicatrix.obs.hex8(e.key)
+        let deps: Vec<cicatrix.core.Dep> = e.deps.clone()
+        deps.sort_by { (a, b) -> std.Ordering => cicatrix.obs.cmp_dep(a, b) }
+        for d in deps {
+            let dq: str = cicatrix.obs.dot_escape("${d.query.name}#${d.query.version}")
+            let dk: str = cicatrix.obs.hex8(d.key)
+            out.push("  \"$q:$k\" -> \"$dq:$dk\";\n")
+        }
+    }
+    out.push("}")
+    out
+}

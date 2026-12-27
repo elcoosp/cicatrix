@@ -1,0 +1,188 @@
+namespace cicatrix.gates
+
+priv fn g8_fp(a: u8, b: u8, c: u8, d: u8) -> cicatrix.core.Fingerprint {
+    cicatrix.core.Fingerprint {
+        bytes: [
+            a, b, c, d, 0u8, 0u8, 0u8, 0u8,
+            0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+            0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+            0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        ]
+    }
+}
+
+priv fn g8_qid(name: str) -> cicatrix.core.QueryId {
+    cicatrix.core.QueryId { name: name.clone(), version: 1u32 }
+}
+
+priv fn g8_stamp(epoch: u64, seq: u64) -> cicatrix.core.Stamp {
+    cicatrix.core.Stamp { epoch: epoch, seq: seq }
+}
+
+priv fn g8_entry(name: str, key: cicatrix.core.Fingerprint, at: cicatrix.core.Stamp) -> cicatrix.memo.Entry {
+    cicatrix.memo.Entry.new(
+        cicatrix.core.QueryId { name: name.clone(), version: 1u32 },
+        key,
+        std.bytes.of_str("v"),
+        at,
+    )
+}
+
+priv fn g8_trace(reason: cicatrix.obs.Reason) -> cicatrix.obs.Trace {
+    let deps: Vec<cicatrix.obs.TraceDep> = Vec.new<cicatrix.obs.TraceDep>()
+    deps.push(cicatrix.obs.TraceDep {
+        query: cicatrix.core.QueryId { name: "source", version: 1u32 },
+        key: g8_fp(0xffu8, 0x00u8, 0x11u8, 0x22u8),
+        changed_at: g8_stamp(1u64, 2u64),
+        changed_since: true,
+    })
+    deps.push(cicatrix.obs.TraceDep {
+        query: cicatrix.core.QueryId { name: "tokens", version: 1u32 },
+        key: g8_fp(0x0au8, 0x1bu8, 0x2cu8, 0x3du8),
+        changed_at: g8_stamp(1u64, 1u64),
+        changed_since: false,
+    })
+    cicatrix.obs.Trace {
+        query: cicatrix.core.QueryId { name: "names", version: 1u32 },
+        key: g8_fp(0x0au8, 0x1bu8, 0x2cu8, 0x3du8),
+        value_fp: g8_fp(0xdeu8, 0xadu8, 0xbeu8, 0xefu8),
+        changed_at: g8_stamp(1u64, 1u64),
+        verified_at: g8_stamp(2u64, 3u64),
+        durability: .Medium,
+        executions: 2u32,
+        reason: reason,
+        deps: deps,
+    }
+}
+
+test "gate G8: render_event renders will with kind prefix and key8" {
+    let e: cicatrix.obs.Event = .WillExecute {
+        query: g8_qid("tokens"),
+        key: g8_fp(0x0au8, 0x1bu8, 0x2cu8, 0x3du8),
+    }
+    assert cicatrix.obs.render_event(e) == "will tokens#1 0a1b2c3d"
+}
+
+test "gate G8: render_event renders validate with valid flag and stamp" {
+    let e: cicatrix.obs.Event = .DidValidate {
+        query: g8_qid("tokens"),
+        key: g8_fp(0x0au8, 0x1bu8, 0x2cu8, 0x3du8),
+        valid: true,
+        at: g8_stamp(2u64, 7u64),
+    }
+    assert cicatrix.obs.render_event(e) == "validate tokens#1 0a1b2c3d valid=true at=2.7"
+}
+
+test "gate G8: render_event renders exec with changed, nanos and stamp" {
+    let e: cicatrix.obs.Event = .DidExecute {
+        query: g8_qid("tokens"),
+        key: g8_fp(0x0au8, 0x1bu8, 0x2cu8, 0x3du8),
+        changed: false,
+        nanos: 42u64,
+        at: g8_stamp(3u64, 9u64),
+    }
+    assert cicatrix.obs.render_event(e) == "exec tokens#1 0a1b2c3d changed=false nanos=42 at=3.9"
+}
+
+test "gate G8: render_event renders cutoff with stamp" {
+    let e: cicatrix.obs.Event = .DidCutoff {
+        query: g8_qid("tokens"),
+        key: g8_fp(0x0au8, 0x1bu8, 0x2cu8, 0x3du8),
+        at: g8_stamp(4u64, 11u64),
+    }
+    assert cicatrix.obs.render_event(e) == "cutoff tokens#1 0a1b2c3d at=4.11"
+}
+
+test "gate G8: render_event renders cancel, cycle and evict lines" {
+    let q: cicatrix.core.QueryId = g8_qid("tokens")
+    let k: cicatrix.core.Fingerprint = g8_fp(0x0au8, 0x1bu8, 0x2cu8, 0x3du8)
+    let c: cicatrix.obs.Event = .DidCancel { query: q.clone(), key: k }
+    let cy: cicatrix.obs.Event = .Cycle { query: q.clone(), key: k }
+    let ev: cicatrix.obs.Event = .DidEvict { query: q, key: k }
+    assert cicatrix.obs.render_event(c) == "cancel tokens#1 0a1b2c3d"
+    assert cicatrix.obs.render_event(cy) == "cycle tokens#1 0a1b2c3d"
+    assert cicatrix.obs.render_event(ev) == "evict tokens#1 0a1b2c3d"
+}
+
+test "gate G8: render_event renders restored counts" {
+    let e: cicatrix.obs.Event = .Restored { entries: 5u64, corrupt: 1u64, skipped: 2u64 }
+    assert cicatrix.obs.render_event(e) == "restored entries=5 corrupt=1 skipped=2"
+}
+
+test "gate G8: hex8 renders lowercase eight hex characters" {
+    let k: str = cicatrix.obs.hex8(g8_fp(0xabu8, 0xcdu8, 0xefu8, 0x01u8))
+    assert k == "abcdef01"
+    assert k.len() == 8u64
+}
+
+test "gate G8: render_stats renders ten counters in Stats field order" {
+    let s: cicatrix.obs.Stats = cicatrix.obs.Stats {
+        hits: 1u64, misses: 2u64, validations: 3u64, executions: 4u64, cutoffs: 5u64,
+        cancels: 6u64, evictions: 7u64, restored: 8u64, invalidations: 9u64, cycles: 10u64,
+    }
+    let want: str = "hits 1\nmisses 2\nvalidations 3\nexecutions 4\ncutoffs 5\ncancels 6\nevictions 7\nrestored 8\ninvalidations 9\ncycles 10"
+    assert cicatrix.obs.render_stats(s) == want
+    assert cicatrix.obs.render_stats(s).lines().len() == 10u64
+}
+
+test "gate G8: render_stats renders the zeroed counter set" {
+    let want: str = "hits 0\nmisses 0\nvalidations 0\nexecutions 0\ncutoffs 0\ncancels 0\nevictions 0\nrestored 0\ninvalidations 0\ncycles 0"
+    assert cicatrix.obs.render_stats(cicatrix.obs.Stats.new()) == want
+}
+
+test "gate G8: render_trace renders header, reason and two dependencies" {
+    let t: cicatrix.obs.Trace = g8_trace(.Computed)
+    let want: str = "names#1 0a1b2c3d value_fp=deadbeef changed_at=1.1 verified_at=2.3 durability=medium executions=2\nreason computed\n  dep source#1 ff001122 at=1.2 changed=true\n  dep tokens#1 0a1b2c3d at=1.1 changed=false"
+    assert cicatrix.obs.render_trace(t) == want
+}
+
+test "gate G8: render_trace round-trips every reason name" {
+    assert cicatrix.obs.render_trace(g8_trace(.Cached)).contains("reason cached")
+    assert cicatrix.obs.render_trace(g8_trace(.Computed)).contains("reason computed")
+    assert cicatrix.obs.render_trace(g8_trace(.Cutoff)).contains("reason cutoff")
+    assert cicatrix.obs.render_trace(g8_trace(.Invalidated)).contains("reason invalidated")
+    assert cicatrix.obs.render_trace(g8_trace(.Input)).contains("reason input")
+    assert cicatrix.obs.render_trace(g8_trace(.Missing)).contains("reason missing")
+}
+
+test "gate G8: dot renders a node line per slot and an edge line per dependency" {
+    let entries: Vec<cicatrix.memo.Entry> = Vec.new<cicatrix.memo.Entry>()
+    let source: cicatrix.memo.Entry = g8_entry("source", g8_fp(0xffu8, 0x00u8, 0x11u8, 0x22u8), g8_stamp(1u64, 1u64))
+    let tokens: cicatrix.memo.Entry = g8_entry("tokens", g8_fp(0x0au8, 0x1bu8, 0x2cu8, 0x3du8), g8_stamp(1u64, 2u64))
+    tokens.deps.push(cicatrix.core.Dep {
+        query: g8_qid("source"),
+        key: g8_fp(0xffu8, 0x00u8, 0x11u8, 0x22u8),
+        changed_at: g8_stamp(1u64, 1u64),
+    })
+    entries.push(tokens)
+    entries.push(source)
+    let out: str = cicatrix.obs.dot(entries)
+    let want: str = "digraph cicatrix {\n  \"source#1:ff001122\" [label=\"source#1\\nff001122\"];\n  \"tokens#1:0a1b2c3d\" [label=\"tokens#1\\n0a1b2c3d\"];\n  \"tokens#1:0a1b2c3d\" -> \"source#1:ff001122\";\n}"
+    assert out == want
+    assert out.lines().len() == 5u64
+}
+
+test "gate G8: dot sorts entries by query name then key bytes" {
+    let entries: Vec<cicatrix.memo.Entry> = Vec.new<cicatrix.memo.Entry>()
+    entries.push(g8_entry("beta", g8_fp(0x11u8, 0u8, 0u8, 0u8), g8_stamp(1u64, 1u64)))
+    entries.push(g8_entry("alpha", g8_fp(0x22u8, 0u8, 0u8, 0u8), g8_stamp(1u64, 1u64)))
+    entries.push(g8_entry("alpha", g8_fp(0x01u8, 0u8, 0u8, 0u8), g8_stamp(1u64, 1u64)))
+    let out: str = cicatrix.obs.dot(entries)
+    let a1: u64 = out.find("alpha#1:01000000") ?? 0u64
+    let a2: u64 = out.find("alpha#1:22000000") ?? 0u64
+    let b: u64 = out.find("beta#1:11000000") ?? 0u64
+    assert a1 < a2
+    assert a2 < b
+}
+
+test "gate G8: dot renders an empty graph for an empty table" {
+    let entries: Vec<cicatrix.memo.Entry> = Vec.new<cicatrix.memo.Entry>()
+    assert cicatrix.obs.dot(entries) == "digraph cicatrix {\n}"
+}
+
+test "gate G8: dot escapes quotes in query names" {
+    let entries: Vec<cicatrix.memo.Entry> = Vec.new<cicatrix.memo.Entry>()
+    entries.push(g8_entry("we\"ird", g8_fp(0x01u8, 0u8, 0u8, 0u8), g8_stamp(1u64, 1u64)))
+    let out: str = cicatrix.obs.dot(entries)
+    assert out.contains("\"we\\\"ird#1:01000000\"")
+}
