@@ -32,7 +32,7 @@ rows:
   - id: R18 status: done  gate: G18 deps: [R17]                   est_agent_days: 2    lane: perf2
   - id: R19 status: done  gate: G19 deps: [R17]                   est_agent_days: 2    lane: stress
   - id: R20 status: done  gate: G20 deps: [R18]                   est_agent_days: 1.5  lane: restore
-  - id: R21 status: todo  gate: G21 deps: [R20]                   est_agent_days: 1.5  lane: cancel
+  - id: R21 status: gated gate: G21 deps: [R20]                   est_agent_days: 1.5  lane: cancel
   - id: R22 status: done  gate: G22 deps: [R20]                   est_agent_days: 1.5  lane: lock
 ```
 
