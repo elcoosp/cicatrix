@@ -1,9 +1,85 @@
-# cicatrix
+<div align="center">
+  <img src="https://cdn.jsdelivr.net/gh/elcoosp/cicatrix@main/docs/logo.png" alt="cicatrix Logo" width="300"/>
+  <p>
+    <strong>Incremental computation engine for Blood: memoized queries, dependency scars, red-green validation and early cutoff.</strong><br/>
+    You declare inputs and pure queries; cicatrix remembers the exact dependency edges behind every result and re-executes only what an edit actually changed. Built for compilers, language servers and build systems that must answer in milliseconds after an edit, with an explainable trace of every recomputation.
+  </p>
+  <p>
+    <a href="LICENSE-MIT"><img src="https://img.shields.io/github/license/elcoosp/cicatrix?style=flat-square" alt="License"/></a>
+    <a href="ROADMAP.md"><img src="https://img.shields.io/badge/gates-19%20passing-brightgreen?style=flat-square" alt="Gates"/></a>
+    <a href="package.blood"><img src="https://img.shields.io/badge/blood-v0.0.23%2B-e0443c?style=flat-square" alt="Blood"/></a>
+    <a href="slo.toml"><img src="https://img.shields.io/badge/B1-215%20ns%2Fhit-blue?style=flat-square" alt="B1 warm hit"/></a>
+  </p>
+  <p>
+    <a href="#quickstart">Quickstart</a> •
+    <a href="#features">Features</a> •
+    <a href="#how-it-works">How it works</a> •
+    <a href="#usage">Usage</a> •
+    <a href="#benchmarks">Benchmarks</a> •
+    <a href="docs/guide.md">Guide</a>
+  </p>
+</div>
 
-**The incremental computation engine for Blood.** Declare queries, memoize their scars, re-execute only
-what changed.
+## Quickstart
 
-## Quick start
+Requires [Blood](https://github.com/anomalyco/blood) v0.0.23 or newer (`blood --version`).
+
+```bash
+git clone https://github.com/elcoosp/cicatrix
+cd cicatrix
+export PATH="$HOME/.blood/bin:$PATH"
+blood load .
+blood test -k 'gate G0'
+```
+
+```text
+ok: load
+ok listed=0 picked=3 executed=0 passed=3 failed=0 skipped=0 refused=0 cached=3
+```
+
+Run the whole suite with `blood test`; the performance gates read `slo.toml` and need the optimised
+build: `blood test -k 'gate G10' --release`.
+
+## Features
+
+- **Memoized answers with their proof**: every cached value keeps `changed_at`, `verified_at` and the exact dependency list recorded during its last execution.
+- **Red-green validation and early cutoff**: a suspect entry re-checks only its dependencies, and a recomputed value with an unchanged fingerprint does not disturb its consumers (diamond edit: 1 execution, 1 cutoff).
+- **Durable memos in a checksummed CIC1 store**: records reload *unverified* and are revalidated against the current revision; a corrupt record is never turned into a value.
+- **Shared snapshots across fibers**: revision-pinned snapshots, per-slot single flight, snapshot-level cancellation — eight fibers run 3.7× faster than one.
+- **Explainability**: execution events, counters, a provenance trace (`Runtime.explain`), a Graphviz dump, and a store-only CLI (`inspect`, `list`, `verify`, `gc`, `explain`, `dot`).
+- **Bounded and deterministic**: an event ring bounded by capacity, eviction that never changes a returned value, a model oracle over random DAGs, and 19 gates (G0–G19) green on `main`.
+
+## How it works
+
+Two stamps per entry carry the algorithm: `changed_at` (when the value actually changed) and `verified_at`
+(when its dependency list was last known valid). A snapshot pins the revision; a query call either hits a
+fresh entry, validates the suspect entry's dependencies, or executes the query and records the edges it
+read through `Db`. A recomputed value whose fingerprint equals the previous one is a cutoff: its
+`changed_at` stays behind and its consumers do not move.
+
+```mermaid
+flowchart LR
+  input["input: source"] --> tokens --> names
+  tokens --> doc
+  names --> types
+  doc --> types
+  types --> diagnostics
+```
+
+| Package | Directory | Role |
+|---|---|---|
+| `cicatrix.core` | `core/` | fingerprints, stamps, slots, deps, codecs, `Error` |
+| `cicatrix.memo` | `memo/` | memo `Entry`, `Table`, eviction |
+| `cicatrix.graph` | `graph/` | `Active` cycle stack, validation predicates |
+| `cicatrix.engine` | `engine/` | `Runtime`, `Snapshot`, `Db`, fetch / validate / execute |
+| `cicatrix.disk` | `disk/` | CIC1 record codec and the durable `Store` |
+| `cicatrix.obs` | `obs/` | events, stats, traces, DOT rendering |
+| `cicatrix.cli` | `cli/` | the `cicatrix` binary |
+| `cicatrix.bench` | `bench/` | workloads B1–B7 and the SLO ledger |
+| `cicatrix.examples` | `examples/` | miniature compiler pipeline |
+| `cicatrix.gates` | `gates/` | one file per gate, G0–G19 |
+
+## Usage
 
 A host registers inputs, declares derived queries with `impl cicatrix.engine.Query` (whose `compute` reads
 dependencies through `db`), writes inputs with `Runtime.set`, and reads through a revision-pinned snapshot:
@@ -60,107 +136,59 @@ The host package needs `Dep { name: "cicatrix.engine", caps: [.Fs] }` and the ca
 `needs { std.sys.Fs }`. The full walkthrough — query graph, snapshot loop, durable runtime, explain and
 the CLI tour — is in [docs/guide.md](docs/guide.md).
 
-`cicatrix` is what a compiler, a language server or a build system asks "is this result still good?".
-It keeps, for every memoized value, the exact dependency edges that produced it:
+### CLI
 
-- **Revision stamps** — every input write bumps `(epoch, seq)`; a snapshot is pinned to a revision.
-- **Red-green validation** — a suspect entry re-checks only its dependencies, and reuses its value when none
-  of them moved.
-- **Early cutoff** — a recomputed value whose fingerprint is unchanged does not disturb its consumers.
-- **Cycle detection** — a re-entered query returns `Error.Cycle` with the path that closes it.
-- **Durable memos** — records land in a checksummed CIC1 store; restarts reload them unverified and
-  revalidate.
-- **Explainability** — events, counters, a provenance trace and a Graphviz dump of the dependency graph.
+Built with `blood build cli -o cicatrix`; it reads a store directory and never builds a runtime.
 
-## Status
+| Command | Output |
+|---|---|
+| `cicatrix version` | `cicatrix 0.1.0 format 1` |
+| `cicatrix inspect <dir>` | `empty`, or count / bytes / epoch / format |
+| `cicatrix list <dir> [--query Q] [--limit N]` | one line per entry |
+| `cicatrix verify <dir>` | `ok / corrupt / skipped`, exit 3 when anything is corrupt |
+| `cicatrix gc <dir> [--max-entries N] [--dry-run]` | `removed` / `bytes` |
+| `cicatrix explain <dir> <query> <key8-or-hex>` | the stored trace of one entry |
+| `cicatrix dot <dir>` | Graphviz DOT of the stored dependency graph |
 
-v0.1, pre-release: rows R0–R19 are implemented and gated, and gates G0–G19 are green
-(Blood v0.0.23, `blood check` clean). R18's stretch target for B6 restore (≤ 150 ms) is still open at
-225 ms; the contract budget (≤ 300 ms) is met.
+## Benchmarks
 
-| Gate | What | Tests |
-|---|---|---:|
-| G0 | workspace, facade, core fingerprints and the u64 codec | 3 |
-| G1 | core types, codecs, memo table, eviction order | 22 |
-| G2 | dependency graph, cycle paths, validation predicates | 15 |
-| G3 | fetch / validate / execute, early cutoff, errors | 25 |
-| G4 | events, counters, explain, dot | 14 |
-| G5 | shared snapshots, single flight, cancellation (VM + native) | 9 |
-| G6 | CIC1 record codec, fail-closed decode, store, gc | 21 |
-| G7 | durable runtime: restore, flush, eviction | 12 |
-| G8 | event / stats / trace / DOT rendering | 15 |
-| G9 | the `cicatrix` CLI, 7 subcommands, exit codes | 18 |
-| G10 | benchmarks B1–B7 against `slo.toml` (`--release`) | 8 |
-| G11 | miniature compiler pipeline example | 12 |
-| G12 | model oracle, determinism, record fuzzing | 11 |
-| G13 | performance pass: B1, B4, B5, B6, B7 | 6 |
-| G14 | adversarial edge cases: invariants I1–I14, 1k-deep chains, cycles, eviction, restore | 36 |
-| G15 | documentation reconciled with `slo.toml`, ADR index, frozen API | 8 |
-| G16 | disk hardening: record fuzzing, store invariants, gc determinism | 19 |
-| G17 | timing stability: B1, B5, B7 median re-runs against `slo.toml` (`--release`) | 4 |
-| G18 | shard co-location: B1, B5, B6 medians and the SharedSnapshot validation regression | 4 |
-| G19 | concurrency stress (20 fibers, cancel, eviction) and cyclic-DAG fuzzing | 15 |
+Method: `blood test -k 'gate G10' --release` on an arm64 Mac mini (M4, 10 cores), median of five timed
+passes after one warm-up; thresholds live in [slo.toml](slo.toml), the harness in
+[bench/bench.blood](bench/bench.blood).
 
-Timing gates need the optimised build: `blood test -k 'gate G10' --release` (dev numbers are 3–8× slower
-and will not pass).
-
-Measured on an arm64 Mac mini (M4, 10 cores), release:
-
-| Workload | Measured | Budget |
-|---|---|---|
-| B1 warm hit (1000 slots, 1000000 calls) | 215 ns/hit median (after R18 shard co-location), 1 alloc | ≤ 400 ns/hit, ≤ 1 alloc |
-| B2 cold build (10000 queries) | 1.48 µs/query | ≤ 50 ms, ≤ 5 µs/query |
-| B3 diamond edit (8 levels, 511 nodes) | ≤ 8 executions, ≥ 1 cutoff (measured 1, 1) | ≤ 8 executions, ≥ 1 cutoff |
-| B4 graph edit (1000 chains, 100000 nodes) | 100 executions (0.1 %), 99.9 % hits | ≤ 500 executions (≤ 0.5 %), ≥ 99.5 % hits |
-| B5 parallel (8 fibers × 5000 chains) | 3.71× median (3.41–3.83× across runs) | ≥ 2.5× |
-| B6 restore (10000 entries, 1000 roots) | 225.6 ms, 0 executions | ≤ 300 ms, ≤ 1 % executions |
-| B7 cycle (depth 100) | 69 µs median (67–71 µs) | ≤ 300 µs |
-
-## ADR index
+| Id | Workload | Budget | Measured |
+|---|---|---|---|
+| B1 | warm hits: 1000 entries, 1000000 calls | ≤ 400 ns/hit, ≤ 1 alloc | 215 ns/hit |
+| B2 | cold chain: 10000 queries | ≤ 50 ms, ≤ 5 µs/query | 1.48 µs/query |
+| B3 | diamond edit: 8 levels, 511 nodes | ≤ 8 executions, ≥ 1 cutoff | 1 execution, 1 cutoff |
+| B4 | one-edit graph: 1000 chains of 100, 100000 nodes | ≤ 500 executions, ≤ 0.5 % of cold, ≥ 99.5 % hits | 100 executions, 99.9 % hits |
+| B5 | parallel: 8 fibers × 5000 chains | ≥ 2.5× | 3.7× |
+| B6 | restore: 10000 entries, 1000 roots | ≤ 300 ms, ≤ 1 % executions | 225 ms, 0 executions |
+| B7 | cycle detection: depth 100 | ≤ 300 µs | 69 µs |
 
 Budgets derived from measurement are recorded as ADRs in [docs/decisions/](docs/decisions/):
 
-- [ADR-001](docs/decisions/ADR-001-b1-hit-allocation-floor.md) — B1 hit path allocates exactly one block:
-  the returned `Value` (`b1_max_heap_allocs = 1`).
-- [ADR-002](docs/decisions/ADR-002-b7-cycle-budget.md) — B7 cycle budget 5 µs → 300 µs
-  (`b7_max_cycle_ns = 300000`).
-- [ADR-003](docs/decisions/ADR-003-b6-restore-budget.md) — B6 restore budget 100 ms → 300 ms
-  (`b6_max_restore_ms = 300`).
-- [ADR-004](docs/decisions/ADR-004-b5-parallel-budget.md) — B5 parallel speedup 3.0× → 2.5×
-  (`b5_min_speedup_milli = 2500`).
-- [ADR-005](docs/decisions/ADR-005-b1-hit-budget.md) — B1 warm-hit budget 300 ns → 400 ns
-  (`b1_max_ns_per_hit = 400`).
+- [ADR-001-b1-hit-allocation-floor.md](docs/decisions/ADR-001-b1-hit-allocation-floor.md) — the hit path allocates exactly one block: the returned `Value`.
+- [ADR-002-b7-cycle-budget.md](docs/decisions/ADR-002-b7-cycle-budget.md) — B7 cycle budget raised to 300 µs.
+- [ADR-003-b6-restore-budget.md](docs/decisions/ADR-003-b6-restore-budget.md) — B6 restore budget raised to 300 ms.
+- [ADR-004-b5-parallel-budget.md](docs/decisions/ADR-004-b5-parallel-budget.md) — B5 parallel budget set at 2.5×.
+- [ADR-005-b1-hit-budget.md](docs/decisions/ADR-005-b1-hit-budget.md) — B1 warm-hit budget set at 400 ns.
 
-B1, B5 and B7 run one warm-up pass followed by the median of five timed passes; the gates assert the
-median (with min/max exposed on the outcomes) and gate G17 re-checks three consecutive medians.
+## Status
 
-## Layout
+> [!NOTE]
+> v0.1, pre-release. Every row R0–R20 of the [roadmap](ROADMAP.md) is implemented or documented as a
+> known shortfall, and gates G0–G19 are green on `main` under Blood v0.0.23 (`blood check` clean).
+> macOS arm64 is the measured host. One stretch target stays open: B6 restore ≤ 150 ms (measured 225 ms,
+> inside the 300 ms budget).
 
-| Package | Directory | What |
-|---|---|---|
-| `cicatrix.core` | `core/` | fingerprints, stamps, slots, deps, codecs, `Error` |
-| `cicatrix.memo` | `memo/` | memo `Entry`, `Table`, eviction |
-| `cicatrix.graph` | `graph/` | `Active` cycle stack, validation predicates |
-| `cicatrix.engine` | `engine/` | `Runtime`, `Snapshot`, `Db`, fetch/validate/execute |
-| `cicatrix.disk` | `disk/` | CIC1 record codec and the durable `Store` |
-| `cicatrix.obs` | `obs/` | events, stats, traces, DOT rendering |
-| `cicatrix.cli` | `cli/` | the `cicatrix` binary |
-| `cicatrix.bench` | `bench/` | workloads B1–B7 and SLO ledger |
-| `cicatrix.examples` | `examples/` | mini compiler pipeline example |
-| `cicatrix.gates` | `gates/` | one file per gate |
+Known limits: no cross-process locking on the store, snapshot-level (not per-call) cancellation, and the
+event ring keeps only the last `event_capacity` events.
 
-## Quick loop
+## Learn more
 
-```sh
-export PATH="$HOME/.blood/bin:$PATH"
-blood load .
-blood test -k 'gate G0'
-blood check && blood lint
-```
-
-## Docs
-
-- [docs/guide.md](docs/guide.md) — how a host uses the engine end to end.
-- [ARCHITECTURE.md](ARCHITECTURE.md) — model, invariants, frozen API, algorithm, CIC1 format, SLOs.
-- [ROADMAP.md](ROADMAP.md) — rows, lanes, gates, meta-gates, evidence format.
-- [AGENTS.md](AGENTS.md) — the rules every lane follows.
+- [docs/guide.md](docs/guide.md) — end-to-end host guide, durable runtime, explain and CLI tour
+- [ARCHITECTURE.md](ARCHITECTURE.md) — model, invariants, frozen API, CIC1 format
+- [ROADMAP.md](ROADMAP.md) — rows, lanes, gates and evidence
+- [examples/README.md](examples/README.md) — the miniature compiler pipeline, edit by edit
+- [AGENTS.md](AGENTS.md) — the rules every lane follows
