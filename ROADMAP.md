@@ -24,6 +24,7 @@ rows:
   - id: R10 status: "blocked: B1 508ns>300ns and hit allocs>0; B5 0.303x<3.0x; B6 227.7ms>100ms; B7 317us>5us" gate: G10 deps: [R3, R6] est_agent_days: 2 lane: bench
   - id: R11 status: done  gate: G11 deps: [R3]                    est_agent_days: 1.5  lane: examples
   - id: R12 status: done  gate: G12 deps: [R3, R6]                est_agent_days: 2    lane: tests
+  - id: R13 status: todo  gate: G13 deps: [R10]                   est_agent_days: 3    lane: perf
 ```
 
 Status vocabulary: `todo` → `active` → `gated` (gate green, waiting on review) → `done`; `blocked: <reason>`
@@ -67,6 +68,7 @@ flowchart LR
 | `bench` | `bench/`, `slo.toml`, `gates/g10.blood`, `evidence/G10.md` | §12 | `engine/` |
 | `examples` | `examples/`, `examples/README.md`, `gates/g11.blood`, `evidence/G11.md` | §5.4, §6 | `engine/` |
 | `tests` | `gates/g12.blood`, `gates/model.blood`, `evidence/G12.md` | everything | lane packages |
+| `perf` | `memo/`, `engine/`, `bench/`, `slo.toml`, `gates/g13.blood`, `evidence/G13.md`, `docs/decisions/` | everything | other lanes |
 
 Cross-lane contract changes go through `docs/decisions/ADR-NNN-*.md` **first**, then one commit touching the
 contract (the skeleton files above), then the lane that consumes it. A row that finds a missing upstream
@@ -284,6 +286,24 @@ Owns `gates/model.blood`, `gates/g12.blood`.
 **Gate G12** (`gates/g12.blood`, ≥ 10 tests): ≥ 500 random cases pass against the oracle; determinism
 holds for both engines; fuzz loop over 2,000 random buffers holds; M6 grep holds (no `fail .Unimplemented`
 outside the enum).
+
+### R13 — performance pass · lane `perf` · gate G13
+
+Closes the four R10 shortfalls without moving a threshold silently: every contract change goes through
+`docs/decisions/ADR-NNN-*.md` first, and gates G1–G12 stay green.
+
+- **Hit path** (B1: 508 ns > 300 ns, one entry clone + one value clone per hit): stop cloning the whole
+  `Entry` on a hit; one allocation for the returned value is the floor of the frozen `-> Value` signature —
+  if a view accessor is added it is an ADR + additive API, and the SLO measures the hit path without it.
+- **Memo table** (B4: 114 s for 100k): `Table.take`/`put` are O(n) through `Map.shift_remove`; make
+  take/put O(1) while `Table.oldest`/`evict` stay deterministic.
+- **Parallel** (B5: 0.303× < 3.0×): the global `Mutex<Core>` serializes fibers; single flight must be per
+  slot, not per runtime, and G5 must still hold.
+- **Restore** (B6: 227.7 ms > 100 ms) and **cycle depth** (B7: 317 µs > 5 µs: the `Active` stack does a
+  linear `contains` over `Slot`s with string ids).
+
+Gate G13: `blood test -k 'gate G13'` re-runs B1, B4, B5, B6, B7 with the SLO thresholds of `slo.toml` and
+asserts every one; `blood test` still passes G0–G12.
 
 ---
 
