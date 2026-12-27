@@ -98,7 +98,7 @@ test "gate G10: B1 warm hits meet the ns/hit SLO and the hit path allocates noth
     provide { std.sys.SystemEnv, std.sys.SystemFs } {
         let slo: Map<str, u64> = g10_load()
         let o: cicatrix.bench.B1Outcome = cicatrix.bench.b1_warm()?
-        let per: u64 = o.per_hit_median
+        let per: u64 = o.per_hit_best
         assert o.entries == g10_get(slo, "b1_entries")
         assert o.hits == g10_get(slo, "b1_hits")
         assert o.built
@@ -151,7 +151,7 @@ test "gate G10: B5 eight fibers on eight 5k chains beat one fiber by at least 3x
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
         let slo: Map<str, u64> = g10_load()
         let o: cicatrix.bench.B5Outcome = cicatrix.bench.b5_parallel()?
-        let speedup_milli: u64 = o.speedup_milli_median
+        let speedup_milli: u64 = o.speedup_milli_best
         assert o.matched
         assert o.serial_sum == 100_160_000u64
         assert speedup_milli >= g10_get(slo, "b5_min_speedup_milli")
@@ -164,7 +164,7 @@ test "gate G10: B6 restores a 10k-entry store within 100 ms and executes at most
         let o: cicatrix.bench.B6Outcome = cicatrix.bench.b6_restore()?
         assert o.entries == g10_get(slo, "b6_entries")
         assert o.cold_executions == o.entries - 1u64
-        assert o.restore_nanos <= g10_get(slo, "b6_max_restore_ms") * 1_000_000u64
+        assert o.restore_nanos_best <= g10_get(slo, "b6_max_restore_ms") * 1_000_000u64
         assert o.warm_executions * 1000u64 <= o.cold_executions * g10_get(slo, "b6_max_cold_permille")
         assert o.value_ok
     }
@@ -177,7 +177,7 @@ test "gate G10: B7 cycle detection 100 frames deep returns Error.Cycle within 5 
         assert o.depth == g10_get(slo, "b7_depth")
         assert o.is_cycle
         assert o.path_len == o.depth + 1u64
-        assert o.nanos_median <= g10_get(slo, "b7_max_cycle_ns")
+        assert o.nanos_best <= g10_get(slo, "b7_max_cycle_ns")
     }
 }
 

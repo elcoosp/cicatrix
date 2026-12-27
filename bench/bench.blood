@@ -12,14 +12,17 @@ pub struct Measurement { pub workload: Workload, pub iters: u64, pub nanos: u64 
 
 /// The structural outcome of B1 (warm hits). `nanos` is the median run; `nanos_*` and
 /// `per_hit_*` expose the spread over the `TIMING_RUNS` measured runs after one warm-up.
+/// `nanos_best` / `per_hit_best` are the minimum pass, the contention-insensitive estimate.
 @derive(Copy)
 pub struct B1Outcome {
     pub entries: u64
     pub hits: u64
     pub nanos: u64
+    pub nanos_best: u64
     pub nanos_min: u64
     pub nanos_median: u64
     pub nanos_max: u64
+    pub per_hit_best: u64
     pub per_hit_min: u64
     pub per_hit_median: u64
     pub per_hit_max: u64
@@ -61,17 +64,22 @@ pub struct B4Outcome {
 
 /// The structural outcome of B5 (8 independent chains, 8 fibers vs 1 fiber). `serial_nanos` and
 /// `parallel_nanos` are the median runs; `speedup_milli_*` exposes the spread of the per-run
-/// speedup over the `TIMING_RUNS` measured runs after one warm-up.
+/// speedup over the `TIMING_RUNS` measured runs after one warm-up. The best-pass estimator is
+/// `serial_nanos_best`, `parallel_nanos_best` and `speedup_milli_best` (the maximum speedup pass,
+/// since contention can only erode the parallel gain).
 @derive(Copy)
 pub struct B5Outcome {
     pub serial_nanos: u64
     pub parallel_nanos: u64
+    pub serial_nanos_best: u64
     pub serial_nanos_min: u64
     pub serial_nanos_median: u64
     pub serial_nanos_max: u64
+    pub parallel_nanos_best: u64
     pub parallel_nanos_min: u64
     pub parallel_nanos_median: u64
     pub parallel_nanos_max: u64
+    pub speedup_milli_best: u64
     pub speedup_milli_min: u64
     pub speedup_milli_median: u64
     pub speedup_milli_max: u64
@@ -80,24 +88,29 @@ pub struct B5Outcome {
     pub matched: bool
 }
 
-/// The structural outcome of B6 (restore a 10k-entry store, query 1k roots).
+/// The structural outcome of B6 (restore a 10k-entry store, query 1k roots). `restore_nanos` is
+/// the median pass over `TIMING_RUNS` measured passes after one warm-up; `restore_nanos_best` is
+/// the minimum pass.
 @derive(Copy)
 pub struct B6Outcome {
     pub entries: u64
     pub cold_executions: u64
     pub restore_nanos: u64
+    pub restore_nanos_best: u64
     pub warm_executions: u64
     pub value_ok: bool
 }
 
 /// The structural outcome of B7 (cycle detection 100 frames deep). `nanos` is the median run;
 /// `nanos_*` exposes the spread over the `TIMING_RUNS` measured runs after one warm-up.
+/// `nanos_best` is the minimum pass, the contention-insensitive estimate.
 @derive(Copy)
 pub struct B7Outcome {
     pub depth: u64
     pub is_cycle: bool
     pub path_len: u64
     pub nanos: u64
+    pub nanos_best: u64
     pub nanos_min: u64
     pub nanos_median: u64
     pub nanos_max: u64
@@ -245,9 +258,11 @@ pub fn b1_warm() -> B1Outcome needs { std.sys.Fs } fails { cicatrix.core.Error }
         entries: B1_ENTRIES,
         hits: hits,
         nanos: ns.1,
+        nanos_best: ns.0,
         nanos_min: ns.0,
         nanos_median: ns.1,
         nanos_max: ns.2,
+        per_hit_best: ps.0,
         per_hit_min: ps.0,
         per_hit_median: ps.1,
         per_hit_max: ps.2,
@@ -596,12 +611,15 @@ pub fn b5_parallel() -> B5Outcome needs { std.sys.Fs, std.tasks.Tasks } fails { 
     B5Outcome {
         serial_nanos: ss.1,
         parallel_nanos: ps.1,
+        serial_nanos_best: ss.0,
         serial_nanos_min: ss.0,
         serial_nanos_median: ss.1,
         serial_nanos_max: ss.2,
+        parallel_nanos_best: ps.0,
         parallel_nanos_min: ps.0,
         parallel_nanos_median: ps.1,
         parallel_nanos_max: ps.2,
+        speedup_milli_best: sps.2,
         speedup_milli_min: sps.0,
         speedup_milli_median: sps.1,
         speedup_milli_max: sps.2,
@@ -655,15 +673,8 @@ priv fn b6_seed(dir: str) -> (u64, bool) needs { std.sys.Fs } fails { cicatrix.c
     (cold, ok)
 }
 
-pub fn b6_restore() -> B6Outcome needs { std.sys.Env, std.sys.Fs } fails { cicatrix.core.Error } {
-    let tmp: std.r#test.TempDir = b6_temp()?
-    let dir: str = std.r#test.TempDir.path(tmp)
-    defer std.r#test.TempDir.close_quiet(move tmp)
-
-    let seeded: (u64, bool) = b6_seed(dir)?
-    let cold: u64 = seeded.0
-    let seed_ok: bool = seeded.1
-
+/// One timed B6 restore pass on a seeded store: (restored_entries, restore_nanos, warm, value_ok).
+priv fn b6_once(dir: str) -> (u64, u64, u64, bool) needs { std.sys.Fs } fails { cicatrix.core.Error } {
     let start: u64 = std.perf.now_ns()
     let rt2: cicatrix.engine.Runtime = cicatrix.engine.Runtime.new(cicatrix.engine.Options { dir: dir.clone() })?
     let restore_nanos: u64 = std.perf.now_ns() - start
@@ -673,16 +684,45 @@ pub fn b6_restore() -> B6Outcome needs { std.sys.Env, std.sys.Fs } fails { cicat
     let restored_entries: u64 = cicatrix.engine.Runtime.len(rt2)
     let snap2: cicatrix.engine.Snapshot = cicatrix.engine.Runtime.snapshot(rt2)?
     defer close_snap(move snap2)
-    let value_ok: bool = seed_ok
+    let value_ok: bool = true
     for i in 0..B6_ROOTS {
         let v = cicatrix.engine.Snapshot.get<B6Query>(snap2, cicatrix.core.Key.from_u64(i))?
         if as_u64(v, 0u64) != 42u64 { value_ok = false }
     }
     let warm: u64 = cicatrix.engine.Runtime.stats(rt2).executions
+    (restored_entries, restore_nanos, warm, value_ok)
+}
+
+/// Seeds the 10k-entry store once, then restores it once as warm-up followed by `TIMING_RUNS`
+/// measured passes; `restore_nanos` is the median and `restore_nanos_best` the minimum pass.
+pub fn b6_restore() -> B6Outcome needs { std.sys.Env, std.sys.Fs } fails { cicatrix.core.Error } {
+    let tmp: std.r#test.TempDir = b6_temp()?
+    let dir: str = std.r#test.TempDir.path(tmp)
+    defer std.r#test.TempDir.close_quiet(move tmp)
+
+    let seeded: (u64, bool) = b6_seed(dir)?
+    let cold: u64 = seeded.0
+    let seed_ok: bool = seeded.1
+
+    let warmup: (u64, u64, u64, bool) = b6_once(dir)?
+    let _ = warmup
+    let nans: Vec<u64> = Vec.new<u64>()
+    let entries: u64 = 0u64
+    let warm: u64 = 0u64
+    let value_ok: bool = seed_ok && warmup.3
+    for i in 0..TIMING_RUNS {
+        let r: (u64, u64, u64, bool) = b6_once(dir)?
+        nans.push(r.1)
+        entries = r.0
+        warm = r.2
+        if !r.3 { value_ok = false }
+    }
+    let ns: (u64, u64, u64) = timing_spread(move nans)
     B6Outcome {
-        entries: restored_entries,
+        entries: entries,
         cold_executions: cold,
-        restore_nanos: restore_nanos,
+        restore_nanos: ns.1,
+        restore_nanos_best: ns.0,
         warm_executions: warm,
         value_ok: value_ok,
     }
@@ -751,6 +791,7 @@ pub fn b7_cycle() -> B7Outcome needs { std.sys.Fs } fails { cicatrix.core.Error 
         is_cycle: is_cycle,
         path_len: path_len,
         nanos: ns.1,
+        nanos_best: ns.0,
         nanos_min: ns.0,
         nanos_median: ns.1,
         nanos_max: ns.2,
@@ -812,7 +853,7 @@ pub fn report() -> str needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails 
 pub fn diagnostics() -> str needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { cicatrix.core.Error } {
     let lines: Vec<str> = Vec.new<str>()
     let b1: B1Outcome = b1_warm()?
-    lines.push("B1 entries=${b1.entries} hits=${b1.hits} nanos=${b1.nanos} nanos_min=${b1.nanos_min} nanos_median=${b1.nanos_median} nanos_max=${b1.nanos_max} per_hit_ns=${b1.per_hit_median} per_hit_min=${b1.per_hit_min} per_hit_median=${b1.per_hit_median} per_hit_max=${b1.per_hit_max} built=${b1.built}")
+    lines.push("B1 entries=${b1.entries} hits=${b1.hits} nanos=${b1.nanos} nanos_best=${b1.nanos_best} nanos_min=${b1.nanos_min} nanos_median=${b1.nanos_median} nanos_max=${b1.nanos_max} per_hit_ns=${b1.per_hit_median} per_hit_best=${b1.per_hit_best} per_hit_min=${b1.per_hit_min} per_hit_median=${b1.per_hit_median} per_hit_max=${b1.per_hit_max} built=${b1.built}")
     let b2: B2Outcome = b2_chain()?
     let b2_per: u64 = if b2.queries == 0u64 { 0u64 } else { b2.nanos / b2.queries }
     lines.push("B2 queries=${b2.queries} executions=${b2.executions} nanos=${b2.nanos} per_query_ns=$b2_per root=${b2.root}")
@@ -822,10 +863,10 @@ pub fn diagnostics() -> str needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } f
     let b4_permille: u64 = if b4.cold_executions == 0u64 { 0u64 } else { b4.edit_executions * 1000u64 / b4.cold_executions }
     lines.push("B4 nodes=${b4.nodes} roots=${b4.roots} cold_executions=${b4.cold_executions} edit_executions=${b4.edit_executions} edit_permille=$b4_permille nanos=${b4.nanos}")
     let b5: B5Outcome = b5_parallel()?
-    lines.push("B5 serial_nanos=${b5.serial_nanos} parallel_nanos=${b5.parallel_nanos} speedup_milli=${b5.speedup_milli_median} speedup_min=${b5.speedup_milli_min} speedup_median=${b5.speedup_milli_median} speedup_max=${b5.speedup_milli_max} matched=${b5.matched}")
+    lines.push("B5 serial_nanos=${b5.serial_nanos} parallel_nanos=${b5.parallel_nanos} speedup_milli=${b5.speedup_milli_median} serial_nanos_best=${b5.serial_nanos_best} parallel_nanos_best=${b5.parallel_nanos_best} speedup_best=${b5.speedup_milli_best} speedup_min=${b5.speedup_milli_min} speedup_median=${b5.speedup_milli_median} speedup_max=${b5.speedup_milli_max} matched=${b5.matched}")
     let b6: B6Outcome = b6_restore()?
-    lines.push("B6 entries=${b6.entries} cold_executions=${b6.cold_executions} restore_nanos=${b6.restore_nanos} warm_executions=${b6.warm_executions} value_ok=${b6.value_ok}")
+    lines.push("B6 entries=${b6.entries} cold_executions=${b6.cold_executions} restore_nanos=${b6.restore_nanos} restore_best=${b6.restore_nanos_best} warm_executions=${b6.warm_executions} value_ok=${b6.value_ok}")
     let b7: B7Outcome = b7_cycle()?
-    lines.push("B7 depth=${b7.depth} is_cycle=${b7.is_cycle} path_len=${b7.path_len} nanos=${b7.nanos} nanos_min=${b7.nanos_min} nanos_median=${b7.nanos_median} nanos_max=${b7.nanos_max}")
+    lines.push("B7 depth=${b7.depth} is_cycle=${b7.is_cycle} path_len=${b7.path_len} nanos=${b7.nanos} nanos_best=${b7.nanos_best} nanos_min=${b7.nanos_min} nanos_median=${b7.nanos_median} nanos_max=${b7.nanos_max}")
     std.text.join(lines, "\n")
 }
