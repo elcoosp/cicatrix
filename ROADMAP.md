@@ -31,6 +31,7 @@ rows:
   - id: R17 status: done  gate: G17 deps: [R14]                   est_agent_days: 1    lane: timing
   - id: R18 status: "blocked: B6 restore 225ms vs 150ms target" gate: G18 deps: [R17] est_agent_days: 2 lane: perf2
   - id: R19 status: done  gate: G19 deps: [R17]                   est_agent_days: 2    lane: stress
+  - id: R20 status: todo  gate: G20 deps: [R18]                   est_agent_days: 1.5  lane: restore
 ```
 
 Status vocabulary: `todo` → `active` → `gated` (gate green, waiting on review) → `done`; `blocked: <reason>`
@@ -81,6 +82,7 @@ flowchart LR
 | `timing` | `bench/`, `slo.toml`, `gates/g17.blood`, `evidence/G17.md`, `docs/decisions/` | §12 | other lanes |
 | `perf2` | `engine/`, `memo/`, `bench/`, `slo.toml`, `gates/g18.blood`, `evidence/G18.md`, `docs/decisions/` | everything | `disk/`, `obs/` |
 | `stress` | `gates/g19.blood`, `gates/stress.blood`, `evidence/G19.md` | everything | lane packages |
+| `restore` | `disk/`, `engine/` (restore path only), `README.md` measured rows, `gates/g20.blood`, `evidence/G20.md` | §9, §12 | other gates |
 
 Cross-lane contract changes go through `docs/decisions/ADR-NNN-*.md` **first**, then one commit touching the
 contract (the skeleton files above), then the lane that consumes it. A row that finds a missing upstream
@@ -381,6 +383,24 @@ snapshot lifetimes. Record defects precisely in the evidence file (do not edit e
 reproducer to the captain).
 
 Gate G19: `blood test -k 'gate G19'` ≥ 12 tests; any failure is reported with a minimal reproducer.
+
+### R20 — packed restore index: close R18's B6 target · lane `restore` · gate G20
+
+R18 is blocked on the stretch target B6 restore ≤ 150 ms (measured 225 ms: 10 000 synchronous
+`Fs.read` calls plus directory listing). Close it without changing a frozen signature and without breaking
+the store invariants:
+
+- Preferred: a packed index written on flush (e.g. `<dir>/index` holding the concatenated CIC1 records, or
+  offsets into the entry files), verified by its own checksum/fingerprint; `Store.load_all` prefers it and
+  falls back to the per-file sweep when it is missing, stale or corrupt. `put`/`remove`/`gc` keep it
+  consistent (invalidate or rewrite).
+- Alternative if the index is not enough: parallel reads inside restore (an ADDITIVE entry point is fine;
+  a `needs` change on the frozen `Runtime.new` is not).
+- `verify`, `gc`, `count` and the G16 invariants stay exact; corrupt index never yields a value.
+
+Gate G20: `blood test -k 'gate G20' --release` asserts B6 restore ≤ 150 ms, `Runtime.new` on a store
+without an index still restores, and a corrupted index falls back safely. If the target is missed, record
+the measured number and leave R18/R20 blocked instead of touching `slo.toml`.
 
 ---
 
