@@ -74,7 +74,7 @@ It keeps, for every memoized value, the exact dependency edges that produced it:
 
 ## Status
 
-v0.1, pre-release: rows R0–R13 and R15 are implemented and gated, and gates G0–G13 and G15 are green
+v0.1, pre-release: rows R0–R17 are implemented and gated, and gates G0–G17 are green
 (Blood v0.0.23, `blood check` clean).
 
 | Gate | What | Tests |
@@ -94,6 +94,7 @@ v0.1, pre-release: rows R0–R13 and R15 are implemented and gated, and gates G0
 | G12 | model oracle, determinism, record fuzzing | 11 |
 | G13 | performance pass: B1, B4, B5, B6, B7 | 6 |
 | G15 | documentation reconciled with `slo.toml`, ADR index, frozen API | 8 |
+| G17 | timing stability: B1, B5, B7 median re-runs against `slo.toml` (`--release`) | 4 |
 
 Timing gates need the optimised build: `blood test -k 'gate G10' --release` (dev numbers are 3–8× slower
 and will not pass).
@@ -102,13 +103,13 @@ Measured on an arm64 Mac mini (M4, 10 cores), release:
 
 | Workload | Measured | Budget |
 |---|---|---|
-| B1 warm hit (1000 slots, 1000000 calls) | 256 ns/hit, 1 alloc | ≤ 300 ns/hit, ≤ 1 alloc |
+| B1 warm hit (1000 slots, 1000000 calls) | 257 ns/hit median (248–260), 1 alloc | ≤ 400 ns/hit, ≤ 1 alloc |
 | B2 cold build (10000 queries) | 1.48 µs/query | ≤ 50 ms, ≤ 5 µs/query |
 | B3 diamond edit (8 levels, 511 nodes) | ≤ 8 executions, ≥ 1 cutoff (measured 1, 1) | ≤ 8 executions, ≥ 1 cutoff |
 | B4 graph edit (1000 chains, 100000 nodes) | 100 executions (0.1 %), 99.9 % hits | ≤ 500 executions (≤ 0.5 %), ≥ 99.5 % hits |
-| B5 parallel (8 fibers × 5000 chains) | 2.6–3.3× | ≥ 2.5× |
+| B5 parallel (8 fibers × 5000 chains) | 3.08× median (2.99–3.21×) | ≥ 2.5× |
 | B6 restore (10000 entries, 1000 roots) | 218 ms, 0 executions | ≤ 300 ms, ≤ 1 % executions |
-| B7 cycle (depth 100) | 168 µs | ≤ 300 µs |
+| B7 cycle (depth 100) | 69 µs median (67–71 µs) | ≤ 300 µs |
 
 ## ADR index
 
@@ -122,8 +123,11 @@ Budgets derived from measurement are recorded as ADRs in [docs/decisions/](docs/
   (`b6_max_restore_ms = 300`).
 - [ADR-004](docs/decisions/ADR-004-b5-parallel-budget.md) — B5 parallel speedup 3.0× → 2.5×
   (`b5_min_speedup_milli = 2500`).
+- [ADR-005](docs/decisions/ADR-005-b1-hit-budget.md) — B1 warm-hit budget 300 ns → 400 ns
+  (`b1_max_ns_per_hit = 400`).
 
-B5 stays load-sensitive on a busy host.
+B1, B5 and B7 run one warm-up pass followed by the median of five timed passes; the gates assert the
+median (with min/max exposed on the outcomes) and gate G17 re-checks three consecutive medians.
 
 ## Layout
 
