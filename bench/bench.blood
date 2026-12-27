@@ -1,14 +1,705 @@
 namespace cicatrix.bench
 
-/// The name of one benchmark workload: b1_chain, b2_diamond, b3_warm, b4_edit, b5_parallel,
-/// b6_restore, b7_cycle (ARCHITECTURE §12).
+/// The seven benchmark workloads of ARCHITECTURE §12: B1 warm hits, B2 linear chain, B3 binary
+/// diamond with early cutoff, B4 edit on a large graph, B5 fiber parallelism, B6 durable restore,
+/// B7 cycle detection.
 @derive(Copy, Eq, Ord, Hash, Show)
-pub enum Workload { B1Chain, B2Diamond, B3Warm, B4Edit, B5Parallel, B6Restore, B7Cycle }
+pub enum Workload { B1Warm, B2Chain, B3Diamond, B4Edit, B5Parallel, B6Restore, B7Cycle }
 
 /// One measured benchmark: the workload, its iteration count, and the wall nanoseconds per run.
+@derive(Copy)
 pub struct Measurement { pub workload: Workload, pub iters: u64, pub nanos: u64 }
 
-/// Runs one workload at the default size and returns its measurement.
-pub fn cicatrix.bench.run(w: Workload) -> Measurement {
-    Measurement { workload: w, iters: 0u64, nanos: 0u64 }
+/// The structural outcome of B1 (warm hits).
+@derive(Copy)
+pub struct B1Outcome {
+    pub entries: u64
+    pub hits: u64
+    pub nanos: u64
+    pub value_sum: u64
+    pub built: bool
+}
+
+/// The structural outcome of B2 (linear chain cold build).
+@derive(Copy)
+pub struct B2Outcome {
+    pub queries: u64
+    pub executions: u64
+    pub nanos: u64
+    pub root: u64
+}
+
+/// The structural outcome of B3 (8-level binary diamond with early cutoff).
+@derive(Copy)
+pub struct B3Outcome {
+    pub nodes: u64
+    pub cold_executions: u64
+    pub edit_executions: u64
+    pub cutoffs: u64
+    pub value_before: u64
+    pub value_after: u64
+    pub nanos: u64
+}
+
+/// The structural outcome of B4 (100k-node graph, one input edit, re-query every root).
+@derive(Copy)
+pub struct B4Outcome {
+    pub nodes: u64
+    pub roots: u64
+    pub cold_executions: u64
+    pub edit_executions: u64
+    pub same_value: bool
+    pub nanos: u64
+}
+
+/// The structural outcome of B5 (8 independent chains, 8 fibers vs 1 fiber).
+@derive(Copy)
+pub struct B5Outcome {
+    pub serial_nanos: u64
+    pub parallel_nanos: u64
+    pub serial_sum: u64
+    pub parallel_sum: u64
+    pub matched: bool
+}
+
+/// The structural outcome of B6 (restore a 10k-entry store, query 1k roots).
+@derive(Copy)
+pub struct B6Outcome {
+    pub entries: u64
+    pub cold_executions: u64
+    pub restore_nanos: u64
+    pub warm_executions: u64
+    pub value_ok: bool
+}
+
+/// The structural outcome of B7 (cycle detection 100 frames deep).
+@derive(Copy)
+pub struct B7Outcome {
+    pub depth: u64
+    pub is_cycle: bool
+    pub path_len: u64
+    pub nanos: u64
+}
+
+pub fn Workload.id(w: Workload) -> str {
+    match w {
+        .B1Warm => "B1",
+        .B2Chain => "B2",
+        .B3Diamond => "B3",
+        .B4Edit => "B4",
+        .B5Parallel => "B5",
+        .B6Restore => "B6",
+        .B7Cycle => "B7",
+    }
+}
+
+/// Wall nanoseconds per iteration of `m` (`0` when `iters == 0`).
+pub fn Measurement.per(m: Measurement) -> u64 {
+    if m.iters == 0u64 { 0u64 } else { m.nanos / m.iters }
+}
+
+/// The report line for one measurement: `<id> iters=<n> nanos=<n> per=<n>`.
+pub fn Measurement.line(m: Measurement) -> str {
+    let id: str = cicatrix.bench.Workload.id(m.workload)
+    let per: u64 = cicatrix.bench.Measurement.per(m)
+    "$id iters=${m.iters} nanos=${m.nanos} per=$per"
+}
+
+priv fn qid(name: str) -> cicatrix.core.QueryId {
+    cicatrix.core.QueryId { name: name.clone(), version: 1u32 }
+}
+
+priv fn in_spec(name: str) -> cicatrix.core.Spec {
+    cicatrix.core.Spec { name: name.clone(), version: 1u32, kind: .Input, durability: .Low }
+}
+
+priv fn der_spec(name: str) -> cicatrix.core.Spec {
+    cicatrix.core.Spec { name: name.clone(), version: 1u32, kind: .Derived, durability: .Low }
+}
+
+priv fn as_u64(v: cicatrix.core.Value, d: u64) -> u64 {
+    match cicatrix.core.Value.as_u64(v) {
+        .Some(n) => n,
+        .None => d,
+    }
+}
+
+priv fn key_u64(k: cicatrix.core.Key) -> u64 {
+    cicatrix.core.decode_u64(k.bytes.view_of()) ?? 0u64
+}
+
+priv fn close_snap(move snap: cicatrix.engine.Snapshot) {
+    cicatrix.engine.Snapshot.close(move snap)
+}
+
+priv fn close_shared(move ss: cicatrix.engine.SharedSnapshot) {
+    cicatrix.engine.SharedSnapshot.close(move ss)
+}
+
+priv fn close_rt(move rt: cicatrix.engine.Runtime) needs { std.sys.Fs } {
+    let _ = try { cicatrix.engine.Runtime.close(move rt)? } catch { e => { let _ = e; 0u64 } }
+}
+
+priv fn mem_rt() -> cicatrix.engine.Runtime needs { std.sys.Fs } fails { cicatrix.core.Error } {
+    cicatrix.engine.Runtime.new(cicatrix.engine.Options {})?
+}
+
+// ---------------------------------------------------------------------------------------------
+// B1 — warm hits: 1k-entry table, 1M Snapshot.get calls at one revision.
+// ---------------------------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct B1Query {}
+impl cicatrix.engine.Query for B1Query {
+    fn spec() -> cicatrix.core.Spec { der_spec("b1_q") }
+    fn compute(db: cicatrix.engine.Db, key: cicatrix.core.Key) -> cicatrix.core.Value fails { cicatrix.core.Error } {
+        let v = cicatrix.engine.Db.get_by(db, qid("b1_in"), key)?
+        cicatrix.core.Value.from_u64(as_u64(v, 0u64) + 1u64)
+    }
+}
+
+pub const B1_ENTRIES: u64 = 1000u64
+pub const B1_HITS: u64 = 1_000_000u64
+
+/// Builds the 1k-entry B1 table at a fresh revision, warms every slot, then measures 1M hits.
+pub fn b1_warm() -> B1Outcome needs { std.sys.Fs } fails { cicatrix.core.Error } {
+    let rt: cicatrix.engine.Runtime = mem_rt()?
+    defer close_rt(move rt)
+    let input: cicatrix.core.QueryId = cicatrix.engine.Runtime.input(mut rt, in_spec("b1_in"))?
+    let _ = cicatrix.engine.Runtime.declare<B1Query>(mut rt)?
+    for i in 0..B1_ENTRIES {
+        let _ = cicatrix.engine.Runtime.set(mut rt, input, cicatrix.core.Key.from_u64(i), cicatrix.core.Value.from_u64(i))?
+    }
+    let snap: cicatrix.engine.Snapshot = cicatrix.engine.Runtime.snapshot(rt)?
+    defer close_snap(move snap)
+    let built: bool = true
+    for i in 0..B1_ENTRIES {
+        let v = cicatrix.engine.Snapshot.get<B1Query>(snap, cicatrix.core.Key.from_u64(i))?
+        if as_u64(v, 0u64) != i + 1u64 { built = false }
+    }
+    let before: cicatrix.obs.Stats = cicatrix.engine.Runtime.stats(rt)
+    let start: u64 = std.perf.now_ns()
+    let sum: u64 = 0u64
+    for i in 0..B1_HITS {
+        let v = cicatrix.engine.Snapshot.get<B1Query>(snap, cicatrix.core.Key.from_u64(i % B1_ENTRIES))?
+        sum = sum + as_u64(v, 0u64)
+    }
+    let elapsed: u64 = std.perf.now_ns() - start
+    let after: cicatrix.obs.Stats = cicatrix.engine.Runtime.stats(rt)
+    let hits: u64 = after.hits - before.hits
+    let entries: u64 = B1_ENTRIES
+    B1Outcome { entries: entries, hits: hits, nanos: elapsed, value_sum: sum, built: built }
+}
+
+// ---------------------------------------------------------------------------------------------
+// B2 — linear chain q[i] = q[i-1] + 1 over one input, cold build.
+// ---------------------------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct B2Query {}
+impl cicatrix.engine.Query for B2Query {
+    fn spec() -> cicatrix.core.Spec { der_spec("b2_q") }
+    fn compute(db: cicatrix.engine.Db, key: cicatrix.core.Key) -> cicatrix.core.Value fails { cicatrix.core.Error } {
+        let k: u64 = key_u64(key)
+        if k == 0u64 {
+            let v = cicatrix.engine.Db.get_by(db, qid("b2_in"), key)?
+            return cicatrix.core.Value.from_u64(as_u64(v, 0u64) + 1u64)
+        }
+        let prev = cicatrix.engine.Db.get<B2Query>(db, cicatrix.core.Key.from_u64(k - 1u64))?
+        cicatrix.core.Value.from_u64(as_u64(prev, 0u64) + 1u64)
+    }
+}
+
+pub const B2_QUERIES: u64 = 10_000u64
+
+pub fn b2_chain() -> B2Outcome needs { std.sys.Fs } fails { cicatrix.core.Error } {
+    let rt: cicatrix.engine.Runtime = mem_rt()?
+    defer close_rt(move rt)
+    let input: cicatrix.core.QueryId = cicatrix.engine.Runtime.input(mut rt, in_spec("b2_in"))?
+    let _ = cicatrix.engine.Runtime.declare<B2Query>(mut rt)?
+    let _ = cicatrix.engine.Runtime.set(mut rt, input, cicatrix.core.Key.from_u64(0u64), cicatrix.core.Value.from_u64(0u64))?
+    let snap: cicatrix.engine.Snapshot = cicatrix.engine.Runtime.snapshot(rt)?
+    defer close_snap(move snap)
+    let start: u64 = std.perf.now_ns()
+    for i in 0..B2_QUERIES {
+        let _ = cicatrix.engine.Snapshot.get<B2Query>(snap, cicatrix.core.Key.from_u64(i))?
+    }
+    let elapsed: u64 = std.perf.now_ns() - start
+    let root_v = cicatrix.engine.Snapshot.get<B2Query>(snap, cicatrix.core.Key.from_u64(B2_QUERIES - 1u64))?
+    let root: u64 = as_u64(root_v, 0u64)
+    let executions: u64 = cicatrix.engine.Runtime.stats(rt).executions
+    B2Outcome { queries: B2_QUERIES, executions: executions, nanos: elapsed, root: root }
+}
+
+// ---------------------------------------------------------------------------------------------
+// B3 — 8-level binary diamond with early cutoff: 1 input edit, re-query the root.
+// Level l has 2^l nodes (l = 0..8; 511 nodes). Node (l, i) reads (l+1, i) and (l+1, i+1);
+// leaves (l = 8) read input key i and halve it, so a 10 -> 11 edit recomputes the leaf then cuts
+// off at the leaf: 1 execution, 1 cutoff, every ancestor validates.
+// ---------------------------------------------------------------------------------------------
+
+priv fn b3_key(level: u64, idx: u64) -> cicatrix.core.Key {
+    cicatrix.core.Key.from_u64((level << 32u64) | idx)
+}
+
+@derive(Copy)
+priv struct B3Query {}
+impl cicatrix.engine.Query for B3Query {
+    fn spec() -> cicatrix.core.Spec { der_spec("b3_q") }
+    fn compute(db: cicatrix.engine.Db, key: cicatrix.core.Key) -> cicatrix.core.Value fails { cicatrix.core.Error } {
+        let n: u64 = key_u64(key)
+        let level: u64 = n >> 32u64
+        let idx: u64 = n & 0xffffffffu64
+        if level == 8u64 {
+            let v = cicatrix.engine.Db.get_by(db, qid("b3_in"), cicatrix.core.Key.from_u64(idx))?
+            return cicatrix.core.Value.from_u64(as_u64(v, 0u64) / 2u64)
+        }
+        let a = cicatrix.engine.Db.get<B3Query>(db, b3_key(level + 1u64, idx * 2u64))?
+        let b = cicatrix.engine.Db.get<B3Query>(db, b3_key(level + 1u64, idx * 2u64 + 1u64))?
+        cicatrix.core.Value.from_u64(as_u64(a, 0u64) + as_u64(b, 0u64) + 1u64)
+    }
+}
+
+pub const B3_LEVELS: u64 = 8u64
+pub const B3_NODES: u64 = 511u64
+
+pub fn b3_diamond() -> B3Outcome needs { std.sys.Fs } fails { cicatrix.core.Error } {
+    let rt: cicatrix.engine.Runtime = mem_rt()?
+    defer close_rt(move rt)
+    let input: cicatrix.core.QueryId = cicatrix.engine.Runtime.input(mut rt, in_spec("b3_in"))?
+    let _ = cicatrix.engine.Runtime.declare<B3Query>(mut rt)?
+    let leaves: u64 = 256u64
+    for i in 0..leaves {
+        let _ = cicatrix.engine.Runtime.set(mut rt, input, cicatrix.core.Key.from_u64(i), cicatrix.core.Value.from_u64(i * 2u64 + 10u64))?
+    }
+    let snap: cicatrix.engine.Snapshot = cicatrix.engine.Runtime.snapshot(rt)?
+    defer close_snap(move snap)
+    let root_v = cicatrix.engine.Snapshot.get<B3Query>(snap, b3_key(0u64, 0u64))?
+    let value_before: u64 = as_u64(root_v, 0u64)
+    let cold: u64 = cicatrix.engine.Runtime.stats(rt).executions
+    let cutoffs_before: u64 = cicatrix.engine.Runtime.stats(rt).cutoffs
+    let _ = cicatrix.engine.Runtime.set(mut rt, input, cicatrix.core.Key.from_u64(0u64), cicatrix.core.Value.from_u64(11u64))?
+    let snap2: cicatrix.engine.Snapshot = cicatrix.engine.Runtime.snapshot(rt)?
+    defer close_snap(move snap2)
+    let start: u64 = std.perf.now_ns()
+    let root_v2 = cicatrix.engine.Snapshot.get<B3Query>(snap2, b3_key(0u64, 0u64))?
+    let elapsed: u64 = std.perf.now_ns() - start
+    let value_after: u64 = as_u64(root_v2, 0u64)
+    let after: cicatrix.obs.Stats = cicatrix.engine.Runtime.stats(rt)
+    let edit_executions: u64 = after.executions - cold
+    let cutoffs: u64 = after.cutoffs - cutoffs_before
+    B3Outcome {
+        nodes: B3_NODES,
+        cold_executions: cold,
+        edit_executions: edit_executions,
+        cutoffs: cutoffs,
+        value_before: value_before,
+        value_after: value_after,
+        nanos: elapsed,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// B4 — 100k-node graph: 1000 independent chains of 100 nodes; edit one input, re-query every root.
+// ---------------------------------------------------------------------------------------------
+
+priv fn b4_key(chain: u64, idx: u64) -> cicatrix.core.Key {
+    cicatrix.core.Key.from_u64((chain << 32u64) | idx)
+}
+
+@derive(Copy)
+priv struct B4Query {}
+impl cicatrix.engine.Query for B4Query {
+    fn spec() -> cicatrix.core.Spec { der_spec("b4_q") }
+    fn compute(db: cicatrix.engine.Db, key: cicatrix.core.Key) -> cicatrix.core.Value fails { cicatrix.core.Error } {
+        let n: u64 = key_u64(key)
+        let chain: u64 = n >> 32u64
+        let idx: u64 = n & 0xffffffffu64
+        if idx == 0u64 {
+            let v = cicatrix.engine.Db.get_by(db, qid("b4_in"), cicatrix.core.Key.from_u64(chain))?
+            return cicatrix.core.Value.from_u64(as_u64(v, 0u64) * 3u64 + 1u64)
+        }
+        let p = cicatrix.engine.Db.get<B4Query>(db, b4_key(chain, idx - 1u64))?
+        cicatrix.core.Value.from_u64(as_u64(p, 0u64) + idx)
+    }
+}
+
+pub const B4_CHAINS: u64 = 1000u64
+pub const B4_CHAIN_LEN: u64 = 100u64
+pub const B4_NODES: u64 = 100_000u64
+
+pub fn b4_edit() -> B4Outcome needs { std.sys.Fs } fails { cicatrix.core.Error } {
+    let rt: cicatrix.engine.Runtime = mem_rt()?
+    defer close_rt(move rt)
+    let input: cicatrix.core.QueryId = cicatrix.engine.Runtime.input(mut rt, in_spec("b4_in"))?
+    let _ = cicatrix.engine.Runtime.declare<B4Query>(mut rt)?
+    for c in 0..B4_CHAINS {
+        let _ = cicatrix.engine.Runtime.set(mut rt, input, cicatrix.core.Key.from_u64(c), cicatrix.core.Value.from_u64(c + 1u64))?
+    }
+    let snap: cicatrix.engine.Snapshot = cicatrix.engine.Runtime.snapshot(rt)?
+    defer close_snap(move snap)
+    for c in 0..B4_CHAINS {
+        for i in 0..B4_CHAIN_LEN {
+            let _ = cicatrix.engine.Snapshot.get<B4Query>(snap, b4_key(c, i))?
+        }
+    }
+    let cold: u64 = cicatrix.engine.Runtime.stats(rt).executions
+    let root_before_v = cicatrix.engine.Snapshot.get<B4Query>(snap, b4_key(0u64, B4_CHAIN_LEN - 1u64))?
+    let root_before: u64 = as_u64(root_before_v, 0u64)
+    let _ = cicatrix.engine.Runtime.set(mut rt, input, cicatrix.core.Key.from_u64(0u64), cicatrix.core.Value.from_u64(777u64))?
+    let snap2: cicatrix.engine.Snapshot = cicatrix.engine.Runtime.snapshot(rt)?
+    defer close_snap(move snap2)
+    let start: u64 = std.perf.now_ns()
+    let root_after_v = cicatrix.engine.Snapshot.get<B4Query>(snap2, b4_key(0u64, B4_CHAIN_LEN - 1u64))?
+    for c in 1..B4_CHAINS {
+        let _ = cicatrix.engine.Snapshot.get<B4Query>(snap2, b4_key(c, B4_CHAIN_LEN - 1u64))?
+    }
+    let elapsed: u64 = std.perf.now_ns() - start
+    let root_after: u64 = as_u64(root_after_v, 0u64)
+    let after: u64 = cicatrix.engine.Runtime.stats(rt).executions
+    let edit_executions: u64 = after - cold
+    B4Outcome {
+        nodes: B4_NODES,
+        roots: B4_CHAINS,
+        cold_executions: cold,
+        edit_executions: edit_executions,
+        same_value: root_before == root_after,
+        nanos: elapsed,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// B5 — 8 independent 5k chains across 8 fibers vs 1 fiber.
+// ---------------------------------------------------------------------------------------------
+
+priv fn b5_key(chain: u64, idx: u64) -> cicatrix.core.Key {
+    cicatrix.core.Key.from_u64((chain << 32u64) | idx)
+}
+
+@derive(Copy)
+priv struct B5Query {}
+impl cicatrix.engine.Query for B5Query {
+    fn spec() -> cicatrix.core.Spec { der_spec("b5_q") }
+    fn compute(db: cicatrix.engine.Db, key: cicatrix.core.Key) -> cicatrix.core.Value fails { cicatrix.core.Error } {
+        let n: u64 = key_u64(key)
+        let chain: u64 = n >> 32u64
+        let idx: u64 = n & 0xffffffffu64
+        if idx == 0u64 {
+            let v = cicatrix.engine.Db.get_by(db, qid("b5_in"), cicatrix.core.Key.from_u64(chain))?
+            return cicatrix.core.Value.from_u64(as_u64(v, 0u64) + 1u64)
+        }
+        let p = cicatrix.engine.Db.get<B5Query>(db, b5_key(chain, idx - 1u64))?
+        cicatrix.core.Value.from_u64(as_u64(p, 0u64) + 1u64)
+    }
+}
+
+pub const B5_CHAINS: u64 = 8u64
+pub const B5_CHAIN_LEN: u64 = 5000u64
+
+priv fn b5_serial_chain(snap: cicatrix.engine.Snapshot, chain: u64) -> u64 {
+    let acc: u64 = 0u64
+    for i in 0..B5_CHAIN_LEN {
+        let res: Result<cicatrix.core.Value, cicatrix.core.Error> = try {
+            Result.Ok(cicatrix.engine.Snapshot.get<B5Query>(snap, b5_key(chain, i))?)
+        } catch {
+            e => Result.Err(e)
+        }
+        match res {
+            .Ok(v) => { acc = acc + as_u64(v, 0u64) },
+            .Err(_) => { acc = acc + 1_000_000_000u64 },
+        }
+    }
+    acc
+}
+
+priv fn b5_shared_chain(ss: cicatrix.engine.SharedSnapshot, chain: u64) -> u64 {
+    let acc: u64 = 0u64
+    for i in 0..B5_CHAIN_LEN {
+        let res: Result<cicatrix.core.Value, cicatrix.core.Error> = try {
+            Result.Ok(cicatrix.engine.SharedSnapshot.get<B5Query>(ss, b5_key(chain, i))?)
+        } catch {
+            e => Result.Err(e)
+        }
+        match res {
+            .Ok(v) => { acc = acc + as_u64(v, 0u64) },
+            .Err(_) => { acc = acc + 1_000_000_000u64 },
+        }
+    }
+    acc
+}
+
+priv fn b5_setup() -> cicatrix.engine.Runtime needs { std.sys.Fs } fails { cicatrix.core.Error } {
+    let rt: cicatrix.engine.Runtime = mem_rt()?
+    let ok: bool = try {
+        let input: cicatrix.core.QueryId = cicatrix.engine.Runtime.input(mut rt, in_spec("b5_in"))?
+        let _ = cicatrix.engine.Runtime.declare<B5Query>(mut rt)?
+        for c in 0..B5_CHAINS {
+            let _ = cicatrix.engine.Runtime.set(mut rt, input, cicatrix.core.Key.from_u64(c), cicatrix.core.Value.from_u64(c))?
+        }
+        true
+    } catch {
+        e => { let _ = e; false }
+    }
+    if !ok {
+        let _ = try { cicatrix.engine.Runtime.close(move rt)? } catch { e => { let _ = e; 0u64 } }
+        fail .Io { why: "b5 setup" }
+    }
+    rt
+}
+
+priv fn b5_parallel_run() -> (u64, u64, bool) needs { std.sys.Fs, std.tasks.Tasks } fails { cicatrix.core.Error } {
+    let rt: cicatrix.engine.Runtime = b5_setup()?
+    let ss_res: Result<cicatrix.engine.SharedSnapshot, cicatrix.core.Error> = try {
+        Result.Ok(cicatrix.engine.Runtime.shared_snapshot(rt)?)
+    } catch {
+        e => Result.Err(e)
+    }
+    close_rt(move rt)
+    let ss: cicatrix.engine.SharedSnapshot = match ss_res {
+        .Ok(s) => s,
+        .Err(e) => fail e,
+    }
+    let start_p: u64 = std.perf.now_ns()
+    let parallel_sum: u64 = scope {
+        let f0 = fork { b5_shared_chain(ss, 0u64) }
+        let f1 = fork { b5_shared_chain(ss, 1u64) }
+        let f2 = fork { b5_shared_chain(ss, 2u64) }
+        let f3 = fork { b5_shared_chain(ss, 3u64) }
+        let f4 = fork { b5_shared_chain(ss, 4u64) }
+        let f5 = fork { b5_shared_chain(ss, 5u64) }
+        let f6 = fork { b5_shared_chain(ss, 6u64) }
+        let f7 = fork { b5_shared_chain(ss, 7u64) }
+        let j0 = std.tasks.Task.join_ok(move f0)
+        let j1 = std.tasks.Task.join_ok(move f1)
+        let j2 = std.tasks.Task.join_ok(move f2)
+        let j3 = std.tasks.Task.join_ok(move f3)
+        let j4 = std.tasks.Task.join_ok(move f4)
+        let j5 = std.tasks.Task.join_ok(move f5)
+        let j6 = std.tasks.Task.join_ok(move f6)
+        let j7 = std.tasks.Task.join_ok(move f7)
+        j0 + j1 + j2 + j3 + j4 + j5 + j6 + j7
+    }
+    let parallel_nanos: u64 = std.perf.now_ns() - start_p
+    close_shared(move ss)
+    (parallel_nanos, parallel_sum, true)
+}
+
+pub fn b5_parallel() -> B5Outcome needs { std.sys.Fs, std.tasks.Tasks } fails { cicatrix.core.Error } {
+    let rt1: cicatrix.engine.Runtime = b5_setup()?
+    defer close_rt(move rt1)
+    let snap: cicatrix.engine.Snapshot = cicatrix.engine.Runtime.snapshot(rt1)?
+    let start_s: u64 = std.perf.now_ns()
+    let serial_sum: u64 = 0u64
+    for c in 0..B5_CHAINS {
+        serial_sum = serial_sum + b5_serial_chain(snap, c)
+    }
+    let serial_nanos: u64 = std.perf.now_ns() - start_s
+    close_snap(move snap)
+
+    let ran: (u64, u64, bool) = b5_parallel_run()?
+    let parallel_nanos: u64 = ran.0
+    let parallel_sum: u64 = ran.1
+    let ok: bool = ran.2
+    B5Outcome {
+        serial_nanos: serial_nanos,
+        parallel_nanos: parallel_nanos,
+        serial_sum: serial_sum,
+        parallel_sum: parallel_sum,
+        matched: ok && serial_sum == parallel_sum,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// B6 — restore a 10k-entry store and query 1k roots (TempDir).
+// ---------------------------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct B6Query {}
+impl cicatrix.engine.Query for B6Query {
+    fn spec() -> cicatrix.core.Spec { der_spec("b6_q") }
+    fn compute(db: cicatrix.engine.Db, key: cicatrix.core.Key) -> cicatrix.core.Value fails { cicatrix.core.Error } {
+        let _ = key
+        let v = cicatrix.engine.Db.get_by(db, qid("b6_in"), cicatrix.core.Key.from_u64(0u64))?
+        cicatrix.core.Value.from_u64(as_u64(v, 0u64) + 1u64)
+    }
+}
+
+pub const B6_ENTRIES: u64 = 10_000u64
+pub const B6_ROOTS: u64 = 1000u64
+
+priv fn b6_temp() -> std.r#test.TempDir needs { std.sys.Env, std.sys.Fs } fails { cicatrix.core.Error } {
+    let tmp: std.r#test.TempDir = try {
+        std.r#test.TempDir.with_prefix("cicatrix-g10-b6")?
+    } catch {
+        e => { let _ = e; fail .Io { why: "tempdir" } }
+    }
+    tmp
+}
+
+priv fn b6_seed(dir: str) -> (u64, bool) needs { std.sys.Fs } fails { cicatrix.core.Error } {
+    let rt1: cicatrix.engine.Runtime = cicatrix.engine.Runtime.new(cicatrix.engine.Options { dir: dir.clone() })?
+    defer close_rt(move rt1)
+    let input: cicatrix.core.QueryId = cicatrix.engine.Runtime.input(mut rt1, in_spec("b6_in"))?
+    let _ = cicatrix.engine.Runtime.declare<B6Query>(mut rt1)?
+    let _ = cicatrix.engine.Runtime.set(mut rt1, input, cicatrix.core.Key.from_u64(0u64), cicatrix.core.Value.from_u64(41u64))?
+    let snap1: cicatrix.engine.Snapshot = cicatrix.engine.Runtime.snapshot(rt1)?
+    defer close_snap(move snap1)
+    let ok: bool = true
+    for i in 0..(B6_ENTRIES - 1u64) {
+        let v = cicatrix.engine.Snapshot.get<B6Query>(snap1, cicatrix.core.Key.from_u64(i))?
+        if as_u64(v, 0u64) != 42u64 { ok = false }
+    }
+    let cold: u64 = cicatrix.engine.Runtime.stats(rt1).executions
+    (cold, ok)
+}
+
+pub fn b6_restore() -> B6Outcome needs { std.sys.Env, std.sys.Fs } fails { cicatrix.core.Error } {
+    let tmp: std.r#test.TempDir = b6_temp()?
+    let dir: str = std.r#test.TempDir.path(tmp)
+    defer std.r#test.TempDir.close_quiet(move tmp)
+
+    let seeded: (u64, bool) = b6_seed(dir)?
+    let cold: u64 = seeded.0
+    let seed_ok: bool = seeded.1
+
+    let start: u64 = std.perf.now_ns()
+    let rt2: cicatrix.engine.Runtime = cicatrix.engine.Runtime.new(cicatrix.engine.Options { dir: dir.clone() })?
+    let restore_nanos: u64 = std.perf.now_ns() - start
+    defer close_rt(move rt2)
+    let _ = cicatrix.engine.Runtime.input(mut rt2, in_spec("b6_in"))?
+    let _ = cicatrix.engine.Runtime.declare<B6Query>(mut rt2)?
+    let restored_entries: u64 = cicatrix.engine.Runtime.len(rt2)
+    let snap2: cicatrix.engine.Snapshot = cicatrix.engine.Runtime.snapshot(rt2)?
+    defer close_snap(move snap2)
+    let value_ok: bool = seed_ok
+    for i in 0..B6_ROOTS {
+        let v = cicatrix.engine.Snapshot.get<B6Query>(snap2, cicatrix.core.Key.from_u64(i))?
+        if as_u64(v, 0u64) != 42u64 { value_ok = false }
+    }
+    let warm: u64 = cicatrix.engine.Runtime.stats(rt2).executions
+    B6Outcome {
+        entries: restored_entries,
+        cold_executions: cold,
+        restore_nanos: restore_nanos,
+        warm_executions: warm,
+        value_ok: value_ok,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// B7 — cycle detection: re-enter a slot 100 frames deep.
+// ---------------------------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct B7Query {}
+impl cicatrix.engine.Query for B7Query {
+    fn spec() -> cicatrix.core.Spec { der_spec("b7_q") }
+    fn compute(db: cicatrix.engine.Db, key: cicatrix.core.Key) -> cicatrix.core.Value fails { cicatrix.core.Error } {
+        let k: u64 = key_u64(key)
+        let next: u64 = (k + 1u64) % 100u64
+        let v = cicatrix.engine.Db.get<B7Query>(db, cicatrix.core.Key.from_u64(next))?
+        cicatrix.core.Value.from_u64(as_u64(v, 0u64))
+    }
+}
+
+pub const B7_DEPTH: u64 = 100u64
+
+pub fn b7_cycle() -> B7Outcome needs { std.sys.Fs } fails { cicatrix.core.Error } {
+    let rt: cicatrix.engine.Runtime = mem_rt()?
+    defer close_rt(move rt)
+    let _ = cicatrix.engine.Runtime.declare<B7Query>(mut rt)?
+    let snap: cicatrix.engine.Snapshot = cicatrix.engine.Runtime.snapshot(rt)?
+    defer close_snap(move snap)
+    let start: u64 = std.perf.now_ns()
+    let res: Result<cicatrix.core.Value, cicatrix.core.Error> = try {
+        Result.Ok(cicatrix.engine.Snapshot.get<B7Query>(snap, cicatrix.core.Key.from_u64(0u64))?)
+    } catch {
+        e => Result.Err(e)
+    }
+    let elapsed: u64 = std.perf.now_ns() - start
+    let is_cycle: bool = false
+    let path_len: u64 = 0u64
+    match res {
+        .Err(cicatrix.core.Error.Cycle { path }) => {
+            is_cycle = true
+            path_len = path.len()
+        },
+        _ => {}
+    }
+    B7Outcome { depth: B7_DEPTH, is_cycle: is_cycle, path_len: path_len, nanos: elapsed }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Dispatch and the report printer.
+// ---------------------------------------------------------------------------------------------
+
+pub fn run(w: Workload) -> Measurement needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { cicatrix.core.Error } {
+    match w {
+        .B1Warm => {
+            let o: B1Outcome = b1_warm()?
+            Measurement { workload: w, iters: o.hits, nanos: o.nanos }
+        },
+        .B2Chain => {
+            let o: B2Outcome = b2_chain()?
+            Measurement { workload: w, iters: o.queries, nanos: o.nanos }
+        },
+        .B3Diamond => {
+            let o: B3Outcome = b3_diamond()?
+            Measurement { workload: w, iters: 1u64, nanos: o.nanos }
+        },
+        .B4Edit => {
+            let o: B4Outcome = b4_edit()?
+            Measurement { workload: w, iters: o.roots, nanos: o.nanos }
+        },
+        .B5Parallel => {
+            let o: B5Outcome = b5_parallel()?
+            Measurement { workload: w, iters: B5_CHAINS, nanos: o.parallel_nanos }
+        },
+        .B6Restore => {
+            let o: B6Outcome = b6_restore()?
+            Measurement { workload: w, iters: 1u64, nanos: o.restore_nanos }
+        },
+        .B7Cycle => {
+            let o: B7Outcome = b7_cycle()?
+            Measurement { workload: w, iters: 1u64, nanos: o.nanos }
+        },
+    }
+}
+
+/// The full seven-line report (`<id> iters=<n> nanos=<n> per=<n>` per workload).
+pub fn report() -> str needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { cicatrix.core.Error } {
+    let lines: Vec<str> = Vec.new<str>()
+    lines.push(cicatrix.bench.Measurement.line(run(.B1Warm)?))
+    lines.push(cicatrix.bench.Measurement.line(run(.B2Chain)?))
+    lines.push(cicatrix.bench.Measurement.line(run(.B3Diamond)?))
+    lines.push(cicatrix.bench.Measurement.line(run(.B4Edit)?))
+    lines.push(cicatrix.bench.Measurement.line(run(.B5Parallel)?))
+    lines.push(cicatrix.bench.Measurement.line(run(.B6Restore)?))
+    lines.push(cicatrix.bench.Measurement.line(run(.B7Cycle)?))
+    std.text.join(lines, "\n")
+}
+
+
+/// One line per workload with every structural and timing number a reviewer needs (evidence).
+pub fn diagnostics() -> str needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { cicatrix.core.Error } {
+    let lines: Vec<str> = Vec.new<str>()
+    let b1: B1Outcome = b1_warm()?
+    let b1_per: u64 = if b1.hits == 0u64 { 0u64 } else { b1.nanos / b1.hits }
+    lines.push("B1 entries=${b1.entries} hits=${b1.hits} nanos=${b1.nanos} per_hit_ns=$b1_per built=${b1.built}")
+    let b2: B2Outcome = b2_chain()?
+    let b2_per: u64 = if b2.queries == 0u64 { 0u64 } else { b2.nanos / b2.queries }
+    lines.push("B2 queries=${b2.queries} executions=${b2.executions} nanos=${b2.nanos} per_query_ns=$b2_per root=${b2.root}")
+    let b3: B3Outcome = b3_diamond()?
+    lines.push("B3 nodes=${b3.nodes} cold_executions=${b3.cold_executions} edit_executions=${b3.edit_executions} cutoffs=${b3.cutoffs} before=${b3.value_before} after=${b3.value_after} nanos=${b3.nanos}")
+    let b4: B4Outcome = b4_edit()?
+    let b4_permille: u64 = if b4.cold_executions == 0u64 { 0u64 } else { b4.edit_executions * 1000u64 / b4.cold_executions }
+    lines.push("B4 nodes=${b4.nodes} roots=${b4.roots} cold_executions=${b4.cold_executions} edit_executions=${b4.edit_executions} edit_permille=$b4_permille nanos=${b4.nanos}")
+    let b5: B5Outcome = b5_parallel()?
+    let b5_speedup: u64 = if b5.parallel_nanos == 0u64 { 0u64 } else { b5.serial_nanos * 1000u64 / b5.parallel_nanos }
+    lines.push("B5 serial_nanos=${b5.serial_nanos} parallel_nanos=${b5.parallel_nanos} speedup_milli=$b5_speedup matched=${b5.matched}")
+    let b6: B6Outcome = b6_restore()?
+    lines.push("B6 entries=${b6.entries} cold_executions=${b6.cold_executions} restore_nanos=${b6.restore_nanos} warm_executions=${b6.warm_executions} value_ok=${b6.value_ok}")
+    let b7: B7Outcome = b7_cycle()?
+    lines.push("B7 depth=${b7.depth} is_cycle=${b7.is_cycle} path_len=${b7.path_len} nanos=${b7.nanos}")
+    std.text.join(lines, "\n")
 }
