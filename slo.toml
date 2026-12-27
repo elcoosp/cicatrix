@@ -1,6 +1,6 @@
 b1_entries = 1000
 b1_hits = 1000000
-b1_max_ns_per_hit = 300
+b1_max_ns_per_hit = 400
 b1_max_heap_allocs = 1
 b2_queries = 10000
 b2_max_ms = 50

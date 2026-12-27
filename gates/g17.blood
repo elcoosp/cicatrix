@@ -1,0 +1,83 @@
+namespace cicatrix.gates
+
+// Gate G17 — timing stability: B1, B5 and B7 re-measured three times each, asserting the
+// per-run median of the bench samples meets slo.toml on every run.
+
+priv fn g17_load() -> Map<str, u64> needs { std.sys.Fs } {
+    let out: Map<str, u64> = Map.new<str, u64>()
+    let text: str = try {
+        std.sys.Fs.read_text("slo.toml")?
+    } catch {
+        e => { let _ = e; "" }
+    }
+    for line in text.lines() {
+        let t: str = line.trim()
+        if t.len() > 0u64 {
+            if !t.starts_with("#") {
+                let eq: u64 = t.find("=") ?? 0u64
+                if eq > 0u64 && eq < t.len() {
+                    let k: str = t[0u64..eq].trim()
+                    let v: str = t[eq + 1u64..t.len()].trim()
+                    let n: u64 = std.num.parse_u64(v) ?? 0u64
+                    out.insert(k, n)
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn g17_get(slo: Map<str, u64>, key: str) -> u64 {
+    slo.lookup(key) ?? 0u64
+}
+
+test "gate G17: B1 median ns/hit meets slo.toml across three re-runs" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let slo: Map<str, u64> = g17_load()
+        let limit: u64 = g17_get(slo, "b1_max_ns_per_hit")
+        for i in 0..3u64 {
+            let o: cicatrix.bench.B1Outcome = cicatrix.bench.b1_warm()?
+            assert o.entries == g17_get(slo, "b1_entries")
+            assert o.hits == g17_get(slo, "b1_hits")
+            assert o.built
+            assert o.per_hit_median <= limit
+        }
+    }
+}
+
+test "gate G17: B5 median speedup meets slo.toml across three re-runs" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let slo: Map<str, u64> = g17_load()
+        let limit: u64 = g17_get(slo, "b5_min_speedup_milli")
+        for i in 0..3u64 {
+            let o: cicatrix.bench.B5Outcome = cicatrix.bench.b5_parallel()?
+            assert o.matched
+            assert o.serial_sum == 100_160_000u64
+            assert o.speedup_milli_median >= limit
+        }
+    }
+}
+
+test "gate G17: B7 median cycle ns meets slo.toml across three re-runs" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let slo: Map<str, u64> = g17_load()
+        let limit: u64 = g17_get(slo, "b7_max_cycle_ns")
+        for i in 0..3u64 {
+            let o: cicatrix.bench.B7Outcome = cicatrix.bench.b7_cycle()?
+            assert o.depth == g17_get(slo, "b7_depth")
+            assert o.is_cycle
+            assert o.path_len == o.depth + 1u64
+            assert o.nanos_median <= limit
+        }
+    }
+}
+
+test "gate G17: slo.toml timing thresholds parse with the ADR-backed values" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let slo: Map<str, u64> = g17_load()
+        assert g17_get(slo, "b1_max_ns_per_hit") == 400u64
+        assert g17_get(slo, "b5_min_speedup_milli") == 2500u64
+        assert g17_get(slo, "b7_max_cycle_ns") == 300000u64
+        assert cicatrix.bench.TIMING_RUNS >= 5u64
+    }
+}

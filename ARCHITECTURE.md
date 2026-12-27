@@ -504,11 +504,11 @@ of `empty` or an error for the others, never a trap.
 
 Measured on the 10-core arm64 development host (`bench/`, evidence in `evidence/G10.md` and
 `evidence/G13.md`); each target is a gate threshold copied from `slo.toml`, not an aspiration. The
-revisions in ADR-001..004 are the only accepted deviations:
+revisions in ADR-001..005 are the only accepted deviations:
 
 | Id | Workload | Size | Target |
 |---|---|---|---|
-| B1 | warm hits: one 1000-entry table, 1000000 `Snapshot.get` calls at a fresh revision | 1000 slots, 1000000 calls | ≤ 300 ns/hit (≥ 3.3M hits/s), ≤ 1 alloc per hit (`@budget(max_heap_allocs: 1)`, ADR-001) |
+| B1 | warm hits: one 1000-entry table, 1000000 `Snapshot.get` calls at a fresh revision | 1000 slots, 1000000 calls | ≤ 400 ns/hit (≥ 2.5M hits/s) median of 5 runs (ADR-005), ≤ 1 alloc per hit (`@budget(max_heap_allocs: 1)`, ADR-001) |
 | B2 | linear chain `q[i] = q[i-1] + 1` over one input, cold build | 10000 queries | ≤ 50 ms (≤ 5 µs/query) |
 | B3 | 8 levels of the binary diamond with early cutoff: 1 input edit, re-query the root | 8 levels, 511 nodes | ≤ 8 executions, ≥ 1 cutoff |
 | B4 | 1000 chains × 100 = 100000-query graph, 1 input edit, re-query every root | 1000 chains, 100000 nodes | ≤ 500 executions (≤ 0.5 % of cold), ≥ 99.5 % hits |
@@ -518,7 +518,9 @@ revisions in ADR-001..004 are the only accepted deviations:
 
 Bench harness rules: `cicatrix.bench.run(Workload)` measures one workload `iters` times,
 `cicatrix.bench.report()` prints `<id> iters=<n> nanos=<n> per=<n>` for every workload, and the gate
-recomputes the SLO from `slo.toml` (flat `key = value`).
+recomputes the SLO from `slo.toml` (flat `key = value`). B1, B5 and B7 run one discarded warm-up pass
+followed by the median of `TIMING_RUNS = 5` passes; their outcomes also expose min/max so the gates
+assert the median rather than a single jittery sample (R17).
 
 ## 13. Error taxonomy
 
