@@ -25,7 +25,7 @@ rows:
   - id: R11 status: done  gate: G11 deps: [R3]                    est_agent_days: 1.5  lane: examples
   - id: R12 status: done  gate: G12 deps: [R3, R6]                est_agent_days: 2    lane: tests
   - id: R13 status: done  gate: G13 deps: [R10]                   est_agent_days: 3    lane: perf
-  - id: R14 status: todo  gate: G14 deps: [R13]                   est_agent_days: 3    lane: hardening
+  - id: R14 status: gated gate: G14 deps: [R13]                   est_agent_days: 3    lane: hardening
   - id: R15 status: done  gate: G15 deps: [R13]                   est_agent_days: 1    lane: docs
   - id: R16 status: done  gate: G16 deps: [R13]                   est_agent_days: 2    lane: disk-hardening
 ```

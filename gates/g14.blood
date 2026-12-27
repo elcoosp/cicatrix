@@ -1,0 +1,1249 @@
+namespace cicatrix.gates
+
+// Gate G14 — hardening: adversarial edge cases over the shipped engine, invariants I1..I14.
+
+priv fn q14(name: str) -> cicatrix.core.QueryId {
+    cicatrix.core.QueryId { name: name.clone(), version: 1u32 }
+}
+
+priv fn as14(v: cicatrix.core.Value, d: u64) -> u64 {
+    match cicatrix.core.Value.as_u64(v) {
+        .Some(n) => n,
+        .None => d,
+    }
+}
+
+priv fn g14_val(res: Result<cicatrix.core.Value, cicatrix.core.Error>, d: u64) -> u64 {
+    match res {
+        .Ok(v) => as14(v, d),
+        .Err(_) => d,
+    }
+}
+
+priv fn close14_rt(move rt: cicatrix.engine.Runtime) needs { std.sys.Fs } {
+    let _ = try { cicatrix.engine.Runtime.close(move rt)? } catch { e => { let _ = e; 0u64 } }
+}
+
+priv fn close14_snap(move snap: cicatrix.engine.Snapshot) {
+    cicatrix.engine.Snapshot.close(move snap)
+}
+
+priv fn in14(name: str) -> cicatrix.core.Spec {
+    cicatrix.core.Spec { name: name.clone(), version: 1u32, kind: .Input, durability: .Low }
+}
+
+priv fn der14(name: str) -> cicatrix.core.Spec {
+    cicatrix.core.Spec { name: name.clone(), version: 1u32, kind: .Derived, durability: .Low }
+}
+
+priv fn g14_declare<Q: cicatrix.engine.Query>(mut rt: cicatrix.engine.Runtime) -> bool {
+    let r: bool = try {
+        let _ = cicatrix.engine.Runtime.declare<Q>(mut rt)?
+        true
+    } catch {
+        e => { let _ = e; false }
+    }
+    r
+}
+
+priv fn g14_input(mut rt: cicatrix.engine.Runtime, name: str) -> bool {
+    let r: bool = try {
+        let _ = cicatrix.engine.Runtime.input(mut rt, in14(name))?
+        true
+    } catch {
+        e => { let _ = e; false }
+    }
+    r
+}
+
+priv fn g14_set(mut rt: cicatrix.engine.Runtime, id: cicatrix.core.QueryId, key: cicatrix.core.Key, value: cicatrix.core.Value) -> Option<cicatrix.core.Stamp> {
+    let r: Option<cicatrix.core.Stamp> = try {
+        Option.Some(cicatrix.engine.Runtime.set(mut rt, id, key, value)?)
+    } catch {
+        e => { let _ = e; Option.None }
+    }
+    r
+}
+
+priv fn g14_set_u64(mut rt: cicatrix.engine.Runtime, name: str, k: u64, v: u64) -> bool {
+    match g14_set(mut rt, q14(name), cicatrix.core.Key.from_u64(k), cicatrix.core.Value.from_u64(v)) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+priv fn g14_get_by(snap: cicatrix.engine.Snapshot, id: cicatrix.core.QueryId, key: cicatrix.core.Key) -> Result<cicatrix.core.Value, cicatrix.core.Error> {
+    let res: Result<cicatrix.core.Value, cicatrix.core.Error> = try {
+        Result.Ok(cicatrix.engine.Snapshot.get_by(snap, id, key)?)
+    } catch {
+        e => Result.Err(e)
+    }
+    res
+}
+
+priv fn g14_get<Q: cicatrix.engine.Query>(snap: cicatrix.engine.Snapshot, key: cicatrix.core.Key) -> Result<cicatrix.core.Value, cicatrix.core.Error> {
+    let res: Result<cicatrix.core.Value, cicatrix.core.Error> = try {
+        Result.Ok(cicatrix.engine.Snapshot.get<Q>(snap, key)?)
+    } catch {
+        e => Result.Err(e)
+    }
+    res
+}
+
+priv fn g14_get_u64_rt(rt: cicatrix.engine.Runtime, id: cicatrix.core.QueryId, key: cicatrix.core.Key) -> u64 {
+    let snap_opt: Option<cicatrix.engine.Snapshot> = try {
+        Option.Some(cicatrix.engine.Runtime.snapshot(rt)?)
+    } catch {
+        e => { let _ = e; Option.None }
+    }
+    let .Some(snap) = snap_opt else { return 999_999u64 }
+    let r: Result<cicatrix.core.Value, cicatrix.core.Error> = g14_get_by(snap, id, key)
+    cicatrix.engine.Snapshot.close(move snap)
+    match r {
+        .Ok(v) => as14(v, 999_999u64),
+        .Err(_) => 999_999u64,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Query fixtures.
+// ---------------------------------------------------------------------------------------------
+
+priv struct G14Plus {}
+impl cicatrix.engine.Query for G14Plus {
+    fn spec() -> cicatrix.core.Spec { der14("g14_q") }
+    fn compute(db: cicatrix.engine.Db, key: cicatrix.core.Key) -> cicatrix.core.Value fails { cicatrix.core.Error } {
+        let v = cicatrix.engine.Db.get_by(db, q14("g14_in"), key)?
+        cicatrix.core.Value.from_u64(as14(v, 0u64) + 1u64)
+    }
+}
+
+priv struct G14Echo {}
+impl cicatrix.engine.Query for G14Echo {
+    fn spec() -> cicatrix.core.Spec { der14("g14_echo") }
+    fn compute(db: cicatrix.engine.Db, key: cicatrix.core.Key) -> cicatrix.core.Value fails { cicatrix.core.Error } {
+        cicatrix.engine.Db.get_by(db, q14("g14_echo_in"), key)?
+    }
+}
+
+priv struct G14C1 {}
+impl cicatrix.engine.Query for G14C1 {
+    fn spec() -> cicatrix.core.Spec { der14("g14_c1") }
+    fn compute(db: cicatrix.engine.Db, key: cicatrix.core.Key) -> cicatrix.core.Value fails { cicatrix.core.Error } {
+        let v = cicatrix.engine.Db.get_by(db, q14("g14_src"), key)?
+        cicatrix.core.Value.from_u64(as14(v, 0u64) % 2u64)
+    }
+}
+
+priv struct G14C2 {}
+impl cicatrix.engine.Query for G14C2 {
+    fn spec() -> cicatrix.core.Spec { der14("g14_c2") }
+    fn compute(db: cicatrix.engine.Db, key: cicatrix.core.Key) -> cicatrix.core.Value fails { cicatrix.core.Error } {
+        let v = cicatrix.engine.Db.get<G14C1>(db, key)?
+        cicatrix.core.Value.from_u64(as14(v, 0u64) * 10u64)
+    }
+}
+
+priv struct G14C3 {}
+impl cicatrix.engine.Query for G14C3 {
+    fn spec() -> cicatrix.core.Spec { der14("g14_c3") }
+    fn compute(db: cicatrix.engine.Db, key: cicatrix.core.Key) -> cicatrix.core.Value fails { cicatrix.core.Error } {
+        let v = cicatrix.engine.Db.get<G14C2>(db, key)?
+        cicatrix.core.Value.from_u64(as14(v, 0u64) + 1u64)
+    }
+}
+
+priv struct G14Deep {}
+impl cicatrix.engine.Query for G14Deep {
+    fn spec() -> cicatrix.core.Spec { der14("g14_deep") }
+    fn compute(db: cicatrix.engine.Db, key: cicatrix.core.Key) -> cicatrix.core.Value fails { cicatrix.core.Error } {
+        let n: u64 = match cicatrix.core.decode_u64(key.bytes.view_of()) {
+            .Some(v) => v,
+            .None => 0u64,
+        }
+        if n == 0u64 {
+            cicatrix.engine.Db.get_by(db, q14("g14_deep_in"), key)?
+        } else {
+            let prev = cicatrix.engine.Db.get_by(db, q14("g14_deep"), cicatrix.core.Key.from_u64(n - 1u64))?
+            cicatrix.core.Value.from_u64(as14(prev, 0u64) + 1u64)
+        }
+    }
+}
+
+priv struct G14Deps {}
+impl cicatrix.engine.Query for G14Deps {
+    fn spec() -> cicatrix.core.Spec { der14("g14_deps") }
+    fn compute(db: cicatrix.engine.Db, key: cicatrix.core.Key) -> cicatrix.core.Value fails { cicatrix.core.Error } {
+        let b = cicatrix.engine.Db.get_by(db, q14("g14_db"), key)?
+        let a = cicatrix.engine.Db.get_by(db, q14("g14_da"), key)?
+        let b2 = cicatrix.engine.Db.get_by(db, q14("g14_db"), key)?
+        let c = cicatrix.engine.Db.get_by(db, q14("g14_dc"), key)?
+        cicatrix.core.Value.from_u64(as14(b, 0u64) + as14(a, 0u64) + as14(b2, 0u64) + as14(c, 0u64))
+    }
+}
+
+priv struct G14Pin {}
+impl cicatrix.engine.Query for G14Pin {
+    fn spec() -> cicatrix.core.Spec { der14("g14_pin") }
+    fn compute(db: cicatrix.engine.Db, key: cicatrix.core.Key) -> cicatrix.core.Value fails { cicatrix.core.Error } {
+        let v = cicatrix.engine.Db.get_by(db, q14("g14_pin_in"), key)?
+        cicatrix.core.Value.from_u64(as14(v, 0u64) * 2u64)
+    }
+}
+
+priv struct G14CycSelf {}
+impl cicatrix.engine.Query for G14CycSelf {
+    fn spec() -> cicatrix.core.Spec { der14("g14_cyc_self") }
+    fn compute(db: cicatrix.engine.Db, key: cicatrix.core.Key) -> cicatrix.core.Value fails { cicatrix.core.Error } {
+        cicatrix.engine.Db.get_by(db, q14("g14_cyc_self"), key)?
+    }
+}
+
+priv struct G14CycA {}
+impl cicatrix.engine.Query for G14CycA {
+    fn spec() -> cicatrix.core.Spec { der14("g14_cyc_a") }
+    fn compute(db: cicatrix.engine.Db, key: cicatrix.core.Key) -> cicatrix.core.Value fails { cicatrix.core.Error } {
+        cicatrix.engine.Db.get_by(db, q14("g14_cyc_b"), key)?
+    }
+}
+
+priv struct G14CycB {}
+impl cicatrix.engine.Query for G14CycB {
+    fn spec() -> cicatrix.core.Spec { der14("g14_cyc_b") }
+    fn compute(db: cicatrix.engine.Db, key: cicatrix.core.Key) -> cicatrix.core.Value fails { cicatrix.core.Error } {
+        cicatrix.engine.Db.get_by(db, q14("g14_cyc_c"), key)?
+    }
+}
+
+priv struct G14CycC {}
+impl cicatrix.engine.Query for G14CycC {
+    fn spec() -> cicatrix.core.Spec { der14("g14_cyc_c") }
+    fn compute(db: cicatrix.engine.Db, key: cicatrix.core.Key) -> cicatrix.core.Value fails { cicatrix.core.Error } {
+        cicatrix.engine.Db.get_by(db, q14("g14_cyc_a"), key)?
+    }
+}
+
+priv struct G14AfterCycle {}
+impl cicatrix.engine.Query for G14AfterCycle {
+    fn spec() -> cicatrix.core.Spec { der14("g14_after_cycle") }
+    fn compute(db: cicatrix.engine.Db, key: cicatrix.core.Key) -> cicatrix.core.Value fails { cicatrix.core.Error } {
+        let v = cicatrix.engine.Db.get_by(db, q14("g14_cyc_in"), key)?
+        cicatrix.core.Value.from_u64(as14(v, 0u64) + 1u64)
+    }
+}
+
+priv struct G14Ev1 {}
+impl cicatrix.engine.Query for G14Ev1 {
+    fn spec() -> cicatrix.core.Spec { der14("g14_ev1") }
+    fn compute(db: cicatrix.engine.Db, key: cicatrix.core.Key) -> cicatrix.core.Value fails { cicatrix.core.Error } {
+        let v = cicatrix.engine.Db.get_by(db, q14("g14_ev_in"), key)?
+        cicatrix.core.Value.from_u64(as14(v, 0u64) + 1u64)
+    }
+}
+
+priv struct G14Ev2 {}
+impl cicatrix.engine.Query for G14Ev2 {
+    fn spec() -> cicatrix.core.Spec { der14("g14_ev2") }
+    fn compute(db: cicatrix.engine.Db, key: cicatrix.core.Key) -> cicatrix.core.Value fails { cicatrix.core.Error } {
+        let v = cicatrix.engine.Db.get<G14Ev1>(db, key)?
+        cicatrix.core.Value.from_u64(as14(v, 0u64) + 1u64)
+    }
+}
+
+priv struct G14Ev3 {}
+impl cicatrix.engine.Query for G14Ev3 {
+    fn spec() -> cicatrix.core.Spec { der14("g14_ev3") }
+    fn compute(db: cicatrix.engine.Db, key: cicatrix.core.Key) -> cicatrix.core.Value fails { cicatrix.core.Error } {
+        let v = cicatrix.engine.Db.get<G14Ev2>(db, key)?
+        cicatrix.core.Value.from_u64(as14(v, 0u64) + 1u64)
+    }
+}
+
+priv struct G14Zq {}
+impl cicatrix.engine.Query for G14Zq {
+    fn spec() -> cicatrix.core.Spec { der14("g14_zq") }
+    fn compute(db: cicatrix.engine.Db, key: cicatrix.core.Key) -> cicatrix.core.Value fails { cicatrix.core.Error } {
+        let v = cicatrix.engine.Db.get_by(db, q14("g14_ev_in"), key)?
+        cicatrix.core.Value.from_u64(as14(v, 0u64) + 1u64)
+    }
+}
+
+priv struct G14Uni {}
+impl cicatrix.engine.Query for G14Uni {
+    fn spec() -> cicatrix.core.Spec { der14("g14_résultat_λ") }
+    fn compute(db: cicatrix.engine.Db, key: cicatrix.core.Key) -> cicatrix.core.Value fails { cicatrix.core.Error } {
+        let v = cicatrix.engine.Db.get_by(db, q14("g14_entrée_λ"), key)?
+        cicatrix.core.Value.from_u64(as14(v, 0u64) + 1u64)
+    }
+}
+
+priv struct G14Dot {}
+impl cicatrix.engine.Query for G14Dot {
+    fn spec() -> cicatrix.core.Spec { der14("g14_dot") }
+    fn compute(db: cicatrix.engine.Db, key: cicatrix.core.Key) -> cicatrix.core.Value fails { cicatrix.core.Error } {
+        let a1 = cicatrix.engine.Db.get_by(db, q14("g14_da"), key)?
+        let a2 = cicatrix.engine.Db.get_by(db, q14("g14_da"), key)?
+        let c1 = cicatrix.engine.Db.get_by(db, q14("g14_dc"), key)?
+        cicatrix.core.Value.from_u64(as14(a1, 0u64) + as14(a2, 0u64) + as14(c1, 0u64))
+    }
+}
+
+priv struct G14Undeclared {}
+impl cicatrix.engine.Query for G14Undeclared {
+    fn spec() -> cicatrix.core.Spec { der14("g14_never_declared") }
+    fn compute(db: cicatrix.engine.Db, key: cicatrix.core.Key) -> cicatrix.core.Value fails { cicatrix.core.Error } {
+        let _ = db
+        let _ = key
+        cicatrix.core.Value.from_u64(0u64)
+    }
+}
+
+priv struct G14Fib {}
+impl cicatrix.engine.Query for G14Fib {
+    fn spec() -> cicatrix.core.Spec { der14("g14_fib") }
+    fn compute(db: cicatrix.engine.Db, key: cicatrix.core.Key) -> cicatrix.core.Value fails { cicatrix.core.Error } {
+        let v = cicatrix.engine.Db.get_by(db, q14("g14_fib_in"), key)?
+        cicatrix.core.Value.from_u64(as14(v, 0u64) + 1u64)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Filesystem helpers for restore tests.
+// ---------------------------------------------------------------------------------------------
+
+priv fn g14_write_raw(path: str, bytes: Vec<u8>) -> () needs { std.sys.Fs } fails { cicatrix.core.Error } {
+    let r: Result<(), std.sys.IoError> = try std.sys.Fs.write(path, bytes)
+    match r {
+        .Ok(_) => (),
+        .Err(_) => fail .Io { why: "test: write failed" },
+    }
+}
+
+priv fn g14_mkdir(path: str) -> () needs { std.sys.Fs } fails { cicatrix.core.Error } {
+    let r: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(path)
+    match r {
+        .Ok(_) => (),
+        .Err(_) => fail .Io { why: "test: mkdir failed" },
+    }
+}
+
+/// A copy of `rec` with its format word replaced and its trailer recomputed.
+priv fn g14_with_format(rec: Vec<u8>, format: u32) -> Vec<u8> {
+    let out: Vec<u8> = rec.clone()
+    out.put_u32_le(4u64, format)
+    let body_end: u64 = out.len() - 32u64
+    let body: Vec<u8> = out.slice(0u64, body_end)
+    let sum: [u8; 32] = std.hash.blake3(body.view_of())
+    for i in 0..32u64 {
+        out[body_end + i] = sum[i]
+    }
+    out
+}
+
+priv fn g14_entries_dir(dir: str) -> str {
+    std.path.join(dir, "entries")
+}
+
+priv fn g14_open(dir: str, max_entries: u64, cap: u64) -> Option<cicatrix.engine.Runtime> needs { std.sys.Fs } {
+    let r: Option<cicatrix.engine.Runtime> = try {
+        Option.Some(cicatrix.engine.Runtime.new(cicatrix.engine.Options {
+            dir: dir.clone(), max_entries: max_entries, event_capacity: cap,
+        })?)
+    } catch {
+        e => { let _ = e; Option.None }
+    }
+    r
+}
+
+priv fn g14_events_joined(rt: cicatrix.engine.Runtime) -> str {
+    let out: str = ""
+    for e in cicatrix.engine.Runtime.events(rt) {
+        out.push(cicatrix.obs.render_event(e))
+        out.push("\n")
+    }
+    out
+}
+
+priv fn g14_find_restored(rt: cicatrix.engine.Runtime) -> (u64, u64, u64) {
+    let entries: u64 = 0u64
+    let corrupt: u64 = 0u64
+    let skipped: u64 = 0u64
+    for e in cicatrix.engine.Runtime.events(rt) {
+        match e {
+            .Restored { entries: n, corrupt: c, skipped: s } => {
+                entries = n
+                corrupt = c
+                skipped = s
+            },
+            _ => {}
+        }
+    }
+    (entries, corrupt, skipped)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Invariants I1..I14 and edge cases.
+// ---------------------------------------------------------------------------------------------
+
+test "gate G14: I1 determinism replaying the same workload gives identical events and values" {
+    provide { std.sys.MemFs } {
+        let first_log: str = ""
+        let first_val: u64 = 0u64
+        for _ in 0..2u64 {
+            let rt = cicatrix.engine.Runtime.new(cicatrix.engine.Options { event_capacity: 64u64 })?
+            defer close14_rt(move rt)
+            assert g14_input(mut rt, "g14_src")
+            assert g14_declare<G14C1>(mut rt)
+            assert g14_declare<G14C2>(mut rt)
+            assert g14_declare<G14C3>(mut rt)
+            assert g14_set_u64(mut rt, "g14_src", 0u64, 1u64)
+            let v1 = g14_get_u64_rt(rt, q14("g14_c3"), cicatrix.core.Key.from_u64(0u64))
+            assert g14_set_u64(mut rt, "g14_src", 0u64, 3u64)
+            let v2 = g14_get_u64_rt(rt, q14("g14_c3"), cicatrix.core.Key.from_u64(0u64))
+            assert g14_set_u64(mut rt, "g14_src", 0u64, 2u64)
+            let v3 = g14_get_u64_rt(rt, q14("g14_c3"), cicatrix.core.Key.from_u64(0u64))
+            let log: str = g14_events_joined(rt)
+            if first_log.len() == 0u64 {
+                first_log = log
+                first_val = v1 * 100u64 + v2 * 10u64 + v3
+            } else {
+                assert log == first_log
+                assert v1 * 100u64 + v2 * 10u64 + v3 == first_val
+            }
+        }
+        assert first_val == 1211u64
+    }
+}
+
+test "gate G14: I2 revision seq increases by exactly one per effective write" {
+    provide { std.sys.MemFs } {
+        let rt = cicatrix.engine.Runtime.new(cicatrix.engine.Options {})?
+        defer close14_rt(move rt)
+        assert g14_input(mut rt, "g14_in")
+        let base = cicatrix.engine.Runtime.revision(rt)
+        let s0_opt = g14_set(mut rt, q14("g14_in"), cicatrix.core.Key.from_u64(0u64), cicatrix.core.Value.from_u64(1u64))
+        let s1_opt = g14_set(mut rt, q14("g14_in"), cicatrix.core.Key.from_u64(1u64), cicatrix.core.Value.from_u64(1u64))
+        let s2_opt = g14_set(mut rt, q14("g14_in"), cicatrix.core.Key.from_u64(0u64), cicatrix.core.Value.from_u64(2u64))
+        let .Some(s0) = s0_opt else { return }
+        let .Some(s1) = s1_opt else { return }
+        let .Some(s2) = s2_opt else { return }
+        assert s0.seq == base.seq + 1u64
+        assert s1.seq == s0.seq + 1u64
+        assert s2.seq == s1.seq + 1u64
+        assert s0 < s1
+        assert s1 < s2
+        assert s0.epoch == base.epoch
+        assert cicatrix.engine.Runtime.revision(rt) == s2
+    }
+}
+
+test "gate G14: I3 a no-op write returns the current stamp and bumps nothing" {
+    provide { std.sys.MemFs } {
+        let rt = cicatrix.engine.Runtime.new(cicatrix.engine.Options {})?
+        defer close14_rt(move rt)
+        assert g14_input(mut rt, "g14_in")
+        let after = g14_set(mut rt, q14("g14_in"), cicatrix.core.Key.from_u64(7u64), cicatrix.core.Value.from_u64(42u64))
+        let .Some(stamp1) = after else { return }
+        let rev_after_first = cicatrix.engine.Runtime.revision(rt)
+        let same_opt = g14_set(mut rt, q14("g14_in"), cicatrix.core.Key.from_u64(7u64), cicatrix.core.Value.from_u64(42u64))
+        let .Some(same) = same_opt else { return }
+        let rev_after_same = cicatrix.engine.Runtime.revision(rt)
+        let other_opt = g14_set(mut rt, q14("g14_in"), cicatrix.core.Key.from_u64(8u64), cicatrix.core.Value.from_u64(42u64))
+        let .Some(other) = other_opt else { return }
+        assert same == stamp1
+        assert rev_after_same == rev_after_first
+        assert other.seq == stamp1.seq + 1u64
+        assert cicatrix.engine.Runtime.revision(rt).seq == stamp1.seq + 1u64
+    }
+}
+
+test "gate G14: I4 a stale snapshot still answers its own revision after a newer edit" {
+    provide { std.sys.MemFs } {
+        let rt = cicatrix.engine.Runtime.new(cicatrix.engine.Options {})?
+        defer close14_rt(move rt)
+        assert g14_input(mut rt, "g14_pin_in")
+        assert g14_declare<G14Pin>(mut rt)
+        assert g14_set_u64(mut rt, "g14_pin_in", 0u64, 10u64)
+        let s1 = cicatrix.engine.Runtime.snapshot(rt)?
+        defer close14_snap(move s1)
+        assert g14_set_u64(mut rt, "g14_pin_in", 0u64, 20u64)
+        let s2 = cicatrix.engine.Runtime.snapshot(rt)?
+        defer close14_snap(move s2)
+        let v2 = g14_get<G14Pin>(s2, cicatrix.core.Key.from_u64(0u64))
+        let v1 = g14_get<G14Pin>(s1, cicatrix.core.Key.from_u64(0u64))
+        let v1_again = g14_get<G14Pin>(s1, cicatrix.core.Key.from_u64(0u64))
+        assert g14_val(v2, 0u64) == 40u64
+        assert g14_val(v1, 0u64) == 20u64
+        assert g14_val(v1_again, 0u64) == 20u64
+    }
+}
+
+test "gate G14: interleaved snapshot computes at its old revision after the new one memoized" {
+    provide { std.sys.MemFs } {
+        let rt = cicatrix.engine.Runtime.new(cicatrix.engine.Options {})?
+        defer close14_rt(move rt)
+        assert g14_input(mut rt, "g14_pin_in")
+        assert g14_declare<G14Pin>(mut rt)
+        assert g14_set_u64(mut rt, "g14_pin_in", 0u64, 1u64)
+        let s_old = cicatrix.engine.Runtime.snapshot(rt)?
+        defer close14_snap(move s_old)
+        assert g14_set_u64(mut rt, "g14_pin_in", 0u64, 5u64)
+        let s_new = cicatrix.engine.Runtime.snapshot(rt)?
+        defer close14_snap(move s_new)
+        let warm = g14_get<G14Pin>(s_new, cicatrix.core.Key.from_u64(0u64))
+        let stale = g14_get<G14Pin>(s_old, cicatrix.core.Key.from_u64(0u64))
+        let old_rev = cicatrix.engine.Snapshot.revision(s_old)
+        let new_rev = cicatrix.engine.Snapshot.revision(s_new)
+        assert g14_val(warm, 0u64) == 10u64
+        assert g14_val(stale, 0u64) == 2u64
+        assert old_rev < new_rev
+        assert cicatrix.engine.Snapshot.revision(s_old) == old_rev
+    }
+}
+
+test "gate G14: I5 a validated entry ends verified at the snapshot revision" {
+    provide { std.sys.MemFs } {
+        let rt = cicatrix.engine.Runtime.new(cicatrix.engine.Options {})?
+        defer close14_rt(move rt)
+        assert g14_input(mut rt, "g14_src")
+        assert g14_declare<G14C1>(mut rt)
+        assert g14_declare<G14C2>(mut rt)
+        assert g14_declare<G14C3>(mut rt)
+        assert g14_set_u64(mut rt, "g14_src", 0u64, 1u64)
+        let _ = g14_get_u64_rt(rt, q14("g14_c3"), cicatrix.core.Key.from_u64(0u64))
+        assert g14_set_u64(mut rt, "g14_src", 0u64, 3u64)
+        let snap = cicatrix.engine.Runtime.snapshot(rt)?
+        defer close14_snap(move snap)
+        let v = g14_get<G14C3>(snap, cicatrix.core.Key.from_u64(0u64))
+        assert g14_val(v, 0u64) == 11u64
+        let tr = cicatrix.engine.Runtime.explain(rt, q14("g14_c2"), cicatrix.core.Key.from_u64(0u64))?
+        let now = cicatrix.engine.Snapshot.revision(snap)
+        assert tr.verified_at == now
+        assert tr.reason == cicatrix.obs.Reason.Cached
+        let val_before = cicatrix.engine.Runtime.stats(rt).validations
+        let v2 = g14_get<G14C3>(snap, cicatrix.core.Key.from_u64(0u64))
+        let val_after = cicatrix.engine.Runtime.stats(rt).validations
+        assert g14_val(v2, 0u64) == 11u64
+        assert val_after == val_before
+    }
+}
+
+test "gate G14: I6 early cutoff across three levels executes once and marks two validations" {
+    provide { std.sys.MemFs } {
+        let rt = cicatrix.engine.Runtime.new(cicatrix.engine.Options {})?
+        defer close14_rt(move rt)
+        assert g14_input(mut rt, "g14_src")
+        assert g14_declare<G14C1>(mut rt)
+        assert g14_declare<G14C2>(mut rt)
+        assert g14_declare<G14C3>(mut rt)
+        assert g14_set_u64(mut rt, "g14_src", 0u64, 1u64)
+        let cold = g14_get_u64_rt(rt, q14("g14_c3"), cicatrix.core.Key.from_u64(0u64))
+        let st_cold = cicatrix.engine.Runtime.stats(rt)
+        let c1_stamp = cicatrix.engine.Runtime.explain(rt, q14("g14_c1"), cicatrix.core.Key.from_u64(0u64))?.changed_at
+        assert g14_set_u64(mut rt, "g14_src", 0u64, 3u64)
+        let warm = g14_get_u64_rt(rt, q14("g14_c3"), cicatrix.core.Key.from_u64(0u64))
+        let st = cicatrix.engine.Runtime.stats(rt)
+        let c1_tr = cicatrix.engine.Runtime.explain(rt, q14("g14_c1"), cicatrix.core.Key.from_u64(0u64))?
+        assert cold == 11u64
+        assert warm == 11u64
+        assert st_cold.executions == 3u64
+        assert st.executions == st_cold.executions + 1u64
+        assert st.cutoffs == 1u64
+        assert st.validations == 2u64
+        assert st.invalidations == st_cold.invalidations
+        assert c1_tr.changed_at == c1_stamp
+        assert c1_tr.verified_at > c1_stamp
+    }
+}
+
+test "gate G14: I6 changing the parity executes all three levels and counts invalidations" {
+    provide { std.sys.MemFs } {
+        let rt = cicatrix.engine.Runtime.new(cicatrix.engine.Options {})?
+        defer close14_rt(move rt)
+        assert g14_input(mut rt, "g14_src")
+        assert g14_declare<G14C1>(mut rt)
+        assert g14_declare<G14C2>(mut rt)
+        assert g14_declare<G14C3>(mut rt)
+        assert g14_set_u64(mut rt, "g14_src", 0u64, 1u64)
+        let _ = g14_get_u64_rt(rt, q14("g14_c3"), cicatrix.core.Key.from_u64(0u64))
+        let inv_before = cicatrix.engine.Runtime.stats(rt).invalidations
+        assert g14_set_u64(mut rt, "g14_src", 0u64, 2u64)
+        let v = g14_get_u64_rt(rt, q14("g14_c3"), cicatrix.core.Key.from_u64(0u64))
+        let st = cicatrix.engine.Runtime.stats(rt)
+        assert v == 1u64
+        assert st.executions == 6u64
+        assert st.cutoffs == 0u64
+        assert st.invalidations == inv_before + 3u64
+    }
+}
+
+test "gate G14: I7 dependency reads are deduplicated in first-read order" {
+    provide { std.sys.MemFs } {
+        let rt = cicatrix.engine.Runtime.new(cicatrix.engine.Options {})?
+        defer close14_rt(move rt)
+        assert g14_input(mut rt, "g14_db")
+        assert g14_input(mut rt, "g14_da")
+        assert g14_input(mut rt, "g14_dc")
+        assert g14_declare<G14Deps>(mut rt)
+        assert g14_set_u64(mut rt, "g14_db", 0u64, 1u64)
+        assert g14_set_u64(mut rt, "g14_da", 0u64, 2u64)
+        assert g14_set_u64(mut rt, "g14_dc", 0u64, 4u64)
+        let v = g14_get_u64_rt(rt, q14("g14_deps"), cicatrix.core.Key.from_u64(0u64))
+        let tr = cicatrix.engine.Runtime.explain(rt, q14("g14_deps"), cicatrix.core.Key.from_u64(0u64))?
+        assert v == 8u64
+        assert tr.deps.len() == 3u64
+        assert tr.deps[0u64].query.name == "g14_db"
+        assert tr.deps[1u64].query.name == "g14_da"
+        assert tr.deps[2u64].query.name == "g14_dc"
+    }
+}
+
+test "gate G14: I7 re-execution refreshes dependency stamps in the same order" {
+    provide { std.sys.MemFs } {
+        let rt = cicatrix.engine.Runtime.new(cicatrix.engine.Options {})?
+        defer close14_rt(move rt)
+        assert g14_input(mut rt, "g14_db")
+        assert g14_input(mut rt, "g14_da")
+        assert g14_input(mut rt, "g14_dc")
+        assert g14_declare<G14Deps>(mut rt)
+        assert g14_set_u64(mut rt, "g14_db", 0u64, 1u64)
+        assert g14_set_u64(mut rt, "g14_da", 0u64, 2u64)
+        assert g14_set_u64(mut rt, "g14_dc", 0u64, 4u64)
+        let _ = g14_get_u64_rt(rt, q14("g14_deps"), cicatrix.core.Key.from_u64(0u64))
+        let db_stamp = cicatrix.engine.Runtime.revision(rt)
+        assert g14_set_u64(mut rt, "g14_db", 0u64, 10u64)
+        let v = g14_get_u64_rt(rt, q14("g14_deps"), cicatrix.core.Key.from_u64(0u64))
+        let tr = cicatrix.engine.Runtime.explain(rt, q14("g14_deps"), cicatrix.core.Key.from_u64(0u64))?
+        assert v == 26u64
+        assert tr.deps.len() == 3u64
+        assert tr.deps[0u64].query.name == "g14_db"
+        assert tr.deps[0u64].changed_at > db_stamp
+        assert tr.deps[2u64].query.name == "g14_dc"
+    }
+}
+
+test "gate G14: I8 a cycle entered at depth greater than one reports the full path" {
+    provide { std.sys.MemFs } {
+        let rt = cicatrix.engine.Runtime.new(cicatrix.engine.Options { event_capacity: 32u64 })?
+        defer close14_rt(move rt)
+        assert g14_declare<G14CycA>(mut rt)
+        assert g14_declare<G14CycB>(mut rt)
+        assert g14_declare<G14CycC>(mut rt)
+        let snap = cicatrix.engine.Runtime.snapshot(rt)?
+        defer close14_snap(move snap)
+        let res = g14_get_by(snap, q14("g14_cyc_a"), cicatrix.core.Key.from_str("k"))
+        match res {
+            .Err(cicatrix.core.Error.Cycle { path }) => {
+                assert path.len() == 4u64
+                assert path[0u64].name == "g14_cyc_a"
+                assert path[1u64].name == "g14_cyc_b"
+                assert path[2u64].name == "g14_cyc_c"
+                assert path[3u64].name == "g14_cyc_a"
+            },
+            _ => assert false,
+        }
+        assert cicatrix.engine.Runtime.stats(rt).cycles == 1u64
+    }
+}
+
+test "gate G14: I8 the engine still works after a cycle error and leaves no entry" {
+    provide { std.sys.MemFs } {
+        let rt = cicatrix.engine.Runtime.new(cicatrix.engine.Options {})?
+        defer close14_rt(move rt)
+        assert g14_input(mut rt, "g14_cyc_in")
+        assert g14_declare<G14CycSelf>(mut rt)
+        assert g14_declare<G14AfterCycle>(mut rt)
+        assert g14_set_u64(mut rt, "g14_cyc_in", 0u64, 41u64)
+        let snap = cicatrix.engine.Runtime.snapshot(rt)?
+        defer close14_snap(move snap)
+        let cyc = g14_get_by(snap, q14("g14_cyc_self"), cicatrix.core.Key.from_str("loop"))
+        let after = g14_get_by(snap, q14("g14_after_cycle"), cicatrix.core.Key.from_u64(0u64))
+        let cyc2 = g14_get_by(snap, q14("g14_cyc_self"), cicatrix.core.Key.from_str("loop"))
+        let len = cicatrix.engine.Runtime.len(rt)
+        match cyc {
+            .Err(cicatrix.core.Error.Cycle { path }) => assert path.len() == 2u64,
+            _ => assert false,
+        }
+        assert g14_val(after, 0u64) == 42u64
+        match cyc2 {
+            .Err(cicatrix.core.Error.Cycle { .. }) => assert true,
+            _ => assert false,
+        }
+        assert len == 2u64
+    }
+}
+
+test "gate G14: I9 a cancelled call returns Cancelled and writes no entry" {
+    provide { std.sys.MemFs } {
+        let rt = cicatrix.engine.Runtime.new(cicatrix.engine.Options { event_capacity: 16u64 })?
+        defer close14_rt(move rt)
+        assert g14_input(mut rt, "g14_in")
+        assert g14_declare<G14Plus>(mut rt)
+        assert g14_set_u64(mut rt, "g14_in", 0u64, 5u64)
+        let len_before = cicatrix.engine.Runtime.len(rt)
+        cicatrix.engine.Runtime.cancel(rt)
+        let snap = cicatrix.engine.Runtime.snapshot(rt)?
+        defer close14_snap(move snap)
+        let res = g14_get<G14Plus>(snap, cicatrix.core.Key.from_u64(0u64))
+        assert cicatrix.engine.Snapshot.is_cancelled(snap)
+        match res {
+            .Err(cicatrix.core.Error.Cancelled) => assert true,
+            _ => assert false,
+        }
+        assert cicatrix.engine.Runtime.len(rt) == len_before
+        assert cicatrix.engine.Runtime.stats(rt).cancels >= 1u64
+    }
+}
+
+test "gate G14: cancel then set then a new snapshot reuses the runtime" {
+    provide { std.sys.MemFs } {
+        let rt = cicatrix.engine.Runtime.new(cicatrix.engine.Options {})?
+        defer close14_rt(move rt)
+        assert g14_input(mut rt, "g14_in")
+        assert g14_declare<G14Plus>(mut rt)
+        assert g14_set_u64(mut rt, "g14_in", 0u64, 5u64)
+        cicatrix.engine.Runtime.cancel(rt)
+        let old_snap = cicatrix.engine.Runtime.snapshot(rt)?
+        defer close14_snap(move old_snap)
+        let old_res = g14_get<G14Plus>(old_snap, cicatrix.core.Key.from_u64(0u64))
+        assert g14_set_u64(mut rt, "g14_in", 0u64, 9u64)
+        let fresh = cicatrix.engine.Runtime.snapshot(rt)?
+        defer close14_snap(move fresh)
+        let v = g14_get<G14Plus>(fresh, cicatrix.core.Key.from_u64(0u64))
+        let revived_old = g14_get<G14Plus>(old_snap, cicatrix.core.Key.from_u64(0u64))
+        assert cicatrix.engine.Snapshot.is_cancelled(fresh) == false
+        assert g14_val(v, 0u64) == 10u64
+        match old_res {
+            .Err(cicatrix.core.Error.Cancelled) => assert true,
+            _ => assert false,
+        }
+        match revived_old {
+            .Err(cicatrix.core.Error.Cancelled) => assert true,
+            _ => assert false,
+        }
+    }
+}
+
+test "gate G14: a no-op set after cancel does not revive a cancelled snapshot" {
+    provide { std.sys.MemFs } {
+        let rt = cicatrix.engine.Runtime.new(cicatrix.engine.Options {})?
+        defer close14_rt(move rt)
+        assert g14_input(mut rt, "g14_in")
+        assert g14_set_u64(mut rt, "g14_in", 0u64, 5u64)
+        cicatrix.engine.Runtime.cancel(rt)
+        let _ = g14_set(mut rt, q14("g14_in"), cicatrix.core.Key.from_u64(0u64), cicatrix.core.Value.from_u64(5u64))
+        let snap = cicatrix.engine.Runtime.snapshot(rt)?
+        defer close14_snap(move snap)
+        assert cicatrix.engine.Snapshot.is_cancelled(snap)
+    }
+}
+
+test "gate G14: I10 restore counts foreign-format and corrupt records" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("cicatrix-g14-bump")?
+        let dir = std.r#test.TempDir.path(tmp)
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let rt1_opt = g14_open(dir, 0u64, 16u64)
+        let .Some(rt1) = rt1_opt else { return }
+        assert g14_input(mut rt1, "g14_in")
+        assert g14_declare<G14Plus>(mut rt1)
+        assert g14_set_u64(mut rt1, "g14_in", 0u64, 1u64)
+        let _ = g14_get_u64_rt(rt1, q14("g14_q"), cicatrix.core.Key.from_u64(0u64))
+        close14_rt(move rt1)
+        let sub: str = std.path.join(g14_entries_dir(dir), "00")
+        g14_mkdir(sub)?
+        let kfp = cicatrix.core.Key.fingerprint(cicatrix.core.Key.from_u64(99u64))
+        let ent = cicatrix.memo.Entry.new(q14("g14_in"), kfp, cicatrix.core.encode_u64(77u64), cicatrix.core.Stamp { epoch: 0u64, seq: 1u64 })
+        let rec = cicatrix.disk.encode_record(ent)
+        g14_write_raw(std.path.join(sub, "skip.entry"), g14_with_format(rec, 0u32))?
+        g14_write_raw(std.path.join(sub, "future.entry"), g14_with_format(rec, 99u32))?
+        let junk: Vec<u8> = Vec.with_capacity<u8>(5u64)
+        junk.push_byte(1u8)
+        junk.push_byte(2u8)
+        junk.push_byte(3u8)
+        junk.push_byte(4u8)
+        junk.push_byte(5u8)
+        g14_write_raw(std.path.join(sub, "junk.entry"), junk)?
+        let rt2_opt = g14_open(dir, 0u64, 32u64)
+        let .Some(rt2) = rt2_opt else { return }
+        defer close14_rt(move rt2)
+        let counts = g14_find_restored(rt2)
+        let restored_stat = cicatrix.engine.Runtime.stats(rt2).restored
+        assert counts.0 == 2u64
+        assert counts.1 == 2u64
+        assert counts.2 == 1u64
+        assert restored_stat == 2u64
+    }
+}
+
+test "gate G14: I11 an unchanged restored multi-level chain validates without executing" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("cicatrix-g14-chain")?
+        let dir = std.r#test.TempDir.path(tmp)
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let rt1_opt = g14_open(dir, 0u64, 16u64)
+        let .Some(rt1) = rt1_opt else { return }
+        assert g14_input(mut rt1, "g14_ev_in")
+        assert g14_declare<G14Ev1>(mut rt1)
+        assert g14_declare<G14Ev2>(mut rt1)
+        assert g14_declare<G14Ev3>(mut rt1)
+        assert g14_set_u64(mut rt1, "g14_ev_in", 0u64, 1u64)
+        let cold = g14_get_u64_rt(rt1, q14("g14_ev3"), cicatrix.core.Key.from_u64(0u64))
+        close14_rt(move rt1)
+        let rt2_opt = g14_open(dir, 0u64, 16u64)
+        let .Some(rt2) = rt2_opt else { return }
+        defer close14_rt(move rt2)
+        assert g14_input(mut rt2, "g14_ev_in")
+        assert g14_declare<G14Ev1>(mut rt2)
+        assert g14_declare<G14Ev2>(mut rt2)
+        assert g14_declare<G14Ev3>(mut rt2)
+        let warm = g14_get_u64_rt(rt2, q14("g14_ev3"), cicatrix.core.Key.from_u64(0u64))
+        let execs = cicatrix.engine.Runtime.stats(rt2).executions
+        assert cold == 4u64
+        assert warm == 4u64
+        assert execs == 0u64
+    }
+}
+
+test "gate G14: I11 restored entries report verified_at STAMP_BASE until validated" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("cicatrix-g14-ver")?
+        let dir = std.r#test.TempDir.path(tmp)
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let rt1_opt = g14_open(dir, 0u64, 16u64)
+        let .Some(rt1) = rt1_opt else { return }
+        assert g14_input(mut rt1, "g14_ev_in")
+        assert g14_declare<G14Ev1>(mut rt1)
+        assert g14_set_u64(mut rt1, "g14_ev_in", 0u64, 3u64)
+        let _ = g14_get_u64_rt(rt1, q14("g14_ev1"), cicatrix.core.Key.from_u64(0u64))
+        close14_rt(move rt1)
+        let rt2_opt = g14_open(dir, 0u64, 16u64)
+        let .Some(rt2) = rt2_opt else { return }
+        defer close14_rt(move rt2)
+        assert g14_input(mut rt2, "g14_ev_in")
+        assert g14_declare<G14Ev1>(mut rt2)
+        let before = cicatrix.engine.Runtime.explain(rt2, q14("g14_ev1"), cicatrix.core.Key.from_u64(0u64))?
+        let v = g14_get_u64_rt(rt2, q14("g14_ev1"), cicatrix.core.Key.from_u64(0u64))
+        let after = cicatrix.engine.Runtime.explain(rt2, q14("g14_ev1"), cicatrix.core.Key.from_u64(0u64))?
+        assert before.verified_at == cicatrix.core.STAMP_BASE
+        assert v == 4u64
+        assert after.verified_at > cicatrix.core.STAMP_BASE
+    }
+}
+
+test "gate G14: duplicate slot records on disk resolve to the newest changed_at" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("cicatrix-g14-dup")?
+        let dir = std.r#test.TempDir.path(tmp)
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let rt0_opt = g14_open(dir, 0u64, 0u64)
+        let .Some(rt0) = rt0_opt else { return }
+        close14_rt(move rt0)
+        let sub: str = std.path.join(g14_entries_dir(dir), "00")
+        g14_mkdir(sub)?
+        let kfp = cicatrix.core.Key.fingerprint(cicatrix.core.Key.from_u64(7u64))
+        let older = cicatrix.memo.Entry.new(q14("g14_dup_in"), kfp, cicatrix.core.encode_u64(10u64), cicatrix.core.Stamp { epoch: 0u64, seq: 1u64 })
+        let newer = cicatrix.memo.Entry.new(q14("g14_dup_in"), kfp, cicatrix.core.encode_u64(20u64), cicatrix.core.Stamp { epoch: 0u64, seq: 2u64 })
+        g14_write_raw(std.path.join(sub, "z_older.entry"), cicatrix.disk.encode_record(older))?
+        g14_write_raw(std.path.join(sub, "a_newer.entry"), cicatrix.disk.encode_record(newer))?
+        let rt_opt = g14_open(dir, 0u64, 16u64)
+        let .Some(rt) = rt_opt else { return }
+        defer close14_rt(move rt)
+        assert g14_input(mut rt, "g14_dup_in")
+        let len = cicatrix.engine.Runtime.len(rt)
+        let snap = cicatrix.engine.Runtime.snapshot(rt)?
+        defer close14_snap(move snap)
+        let v = g14_get_by(snap, q14("g14_dup_in"), cicatrix.core.Key.from_u64(7u64))
+        assert len == 1u64
+        assert g14_val(v, 0u64) == 20u64
+    }
+}
+
+test "gate G14: I12 explain of a missing slot returns a Missing trace" {
+    provide { std.sys.MemFs } {
+        let rt = cicatrix.engine.Runtime.new(cicatrix.engine.Options {})?
+        defer close14_rt(move rt)
+        assert g14_input(mut rt, "g14_in")
+        let tr = cicatrix.engine.Runtime.explain(rt, q14("g14_in"), cicatrix.core.Key.from_u64(404u64))?
+        assert tr.reason == cicatrix.obs.Reason.Missing
+        assert tr.executions == 0u32
+        assert tr.changed_at == cicatrix.core.STAMP_BASE
+        assert tr.verified_at == cicatrix.core.STAMP_BASE
+        assert tr.deps.len() == 0u64
+    }
+}
+
+test "gate G14: I12 explain of an undeclared query is UnknownQuery" {
+    provide { std.sys.MemFs } {
+        let rt = cicatrix.engine.Runtime.new(cicatrix.engine.Options {})?
+        defer close14_rt(move rt)
+        let res: Result<cicatrix.obs.Trace, cicatrix.core.Error> = try {
+            Result.Ok(cicatrix.engine.Runtime.explain(rt, q14("g14_no_such"), cicatrix.core.Key.from_u64(0u64))?)
+        } catch {
+            e => Result.Err(e)
+        }
+        match res {
+            .Err(cicatrix.core.Error.UnknownQuery { query }) => assert query.name == "g14_no_such",
+            _ => assert false,
+        }
+    }
+}
+
+test "gate G14: Snapshot.get of an undeclared QueryId is UnknownQuery" {
+    provide { std.sys.MemFs } {
+        let rt = cicatrix.engine.Runtime.new(cicatrix.engine.Options {})?
+        defer close14_rt(move rt)
+        let snap = cicatrix.engine.Runtime.snapshot(rt)?
+        defer close14_snap(move snap)
+        let res = g14_get<G14Undeclared>(snap, cicatrix.core.Key.from_u64(0u64))
+        match res {
+            .Err(cicatrix.core.Error.UnknownQuery { query }) => assert query.name == "g14_never_declared",
+            _ => assert false,
+        }
+    }
+}
+
+test "gate G14: I13 four fibers on one slot execute once and agree on the value" {
+    provide { std.sys.MemFs } {
+        let rt = cicatrix.engine.Runtime.new(cicatrix.engine.Options {})?
+        assert g14_input(mut rt, "g14_fib_in")
+        assert g14_declare<G14Fib>(mut rt)
+        assert g14_set_u64(mut rt, "g14_fib_in", 0u64, 41u64)
+        let out: (u64, u64) = g14_fib_run(rt)
+        close14_rt(move rt)
+        assert out.0 == 4u64 * 42u64
+        assert out.1 == 1u64
+    }
+}
+
+priv fn g14_fib_run(rt: cicatrix.engine.Runtime) -> (u64, u64) {
+    let ss_opt: Option<cicatrix.engine.SharedSnapshot> = try {
+        Option.Some(cicatrix.engine.Runtime.shared_snapshot(rt)?)
+    } catch {
+        e => { let _ = e; Option.None }
+    }
+    match ss_opt {
+        .None => (0u64, 999u64),
+        .Some(ss) => {
+            let total: u64 = provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+                scope {
+                    let f0 = fork { g14_fib_call(ss) }
+                    let f1 = fork { g14_fib_call(ss) }
+                    let f2 = fork { g14_fib_call(ss) }
+                    let f3 = fork { g14_fib_call(ss) }
+                    let j0 = std.tasks.Task.join_ok(move f0)
+                    let j1 = std.tasks.Task.join_ok(move f1)
+                    let j2 = std.tasks.Task.join_ok(move f2)
+                    let j3 = std.tasks.Task.join_ok(move f3)
+                    j0 + j1 + j2 + j3
+                }
+            }
+            let execs = cicatrix.engine.Runtime.stats(rt).executions
+            cicatrix.engine.SharedSnapshot.close(move ss)
+            (total, execs)
+        },
+    }
+}
+
+priv fn g14_fib_call(ss: cicatrix.engine.SharedSnapshot) -> u64 {
+    let r: Result<cicatrix.core.Value, cicatrix.core.Error> = try {
+        Result.Ok(cicatrix.engine.SharedSnapshot.get<G14Fib>(ss, cicatrix.core.Key.from_u64(0u64))?)
+    } catch {
+        e => Result.Err(e)
+    }
+    match r {
+        .Ok(v) => as14(v, 0u64),
+        .Err(_) => 0u64,
+    }
+}
+
+test "gate G14: I14 evicting derived entries never changes the root value" {
+    provide { std.sys.MemFs } {
+        let rt = cicatrix.engine.Runtime.new(cicatrix.engine.Options { max_entries: 1u64 })?
+        defer close14_rt(move rt)
+        assert g14_input(mut rt, "g14_ev_in")
+        assert g14_declare<G14Ev1>(mut rt)
+        assert g14_declare<G14Ev2>(mut rt)
+        assert g14_declare<G14Ev3>(mut rt)
+        assert g14_set_u64(mut rt, "g14_ev_in", 0u64, 1u64)
+        let first = g14_get_u64_rt(rt, q14("g14_ev3"), cicatrix.core.Key.from_u64(0u64))
+        assert g14_set_u64(mut rt, "g14_ev_in", 0u64, 2u64)
+        let second = g14_get_u64_rt(rt, q14("g14_ev3"), cicatrix.core.Key.from_u64(0u64))
+        let flushed = cicatrix.engine.Runtime.flush(mut rt)?
+        let len = cicatrix.engine.Runtime.len(rt)
+        let third = g14_get_u64_rt(rt, q14("g14_ev3"), cicatrix.core.Key.from_u64(0u64))
+        let evictions = cicatrix.engine.Runtime.stats(rt).evictions
+        assert first == 4u64
+        assert second == 5u64
+        assert flushed == 0u64
+        assert len == 1u64
+        assert third == 5u64
+        assert evictions >= 1u64
+    }
+}
+
+test "gate G14: I14 an evicted input is never answered with its stale previous value" {
+    provide { std.sys.MemFs } {
+        let rt = cicatrix.engine.Runtime.new(cicatrix.engine.Options { max_entries: 1u64 })?
+        defer close14_rt(move rt)
+        assert g14_input(mut rt, "g14_ev_in")
+        assert g14_declare<G14Zq>(mut rt)
+        assert g14_set_u64(mut rt, "g14_ev_in", 0u64, 1u64)
+        let _ = g14_get_u64_rt(rt, q14("g14_zq"), cicatrix.core.Key.from_u64(0u64))
+        assert g14_set_u64(mut rt, "g14_ev_in", 0u64, 2u64)
+        let _ = g14_get_u64_rt(rt, q14("g14_zq"), cicatrix.core.Key.from_u64(0u64))
+        let _ = cicatrix.engine.Runtime.flush(mut rt)?
+        let snap = cicatrix.engine.Runtime.snapshot(rt)?
+        defer close14_snap(move snap)
+        let res = g14_get_by(snap, q14("g14_ev_in"), cicatrix.core.Key.from_u64(0u64))
+        match res {
+            .Ok(v) => assert as14(v, 0u64) == 2u64,
+            .Err(cicatrix.core.Error.MissingInput { .. }) => assert true,
+            _ => assert false,
+        }
+    }
+}
+
+test "gate G14: max_entries zero keeps every entry after flush" {
+    provide { std.sys.MemFs } {
+        let rt = cicatrix.engine.Runtime.new(cicatrix.engine.Options {})?
+        defer close14_rt(move rt)
+        assert g14_input(mut rt, "g14_in")
+        assert g14_declare<G14Plus>(mut rt)
+        for i in 0..5u64 {
+            assert g14_set_u64(mut rt, "g14_in", i, i)
+            let _ = g14_get_u64_rt(rt, q14("g14_q"), cicatrix.core.Key.from_u64(i))
+        }
+        let _ = cicatrix.engine.Runtime.flush(mut rt)?
+        assert cicatrix.engine.Runtime.len(rt) == 10u64
+        assert cicatrix.engine.Runtime.stats(rt).evictions == 0u64
+    }
+}
+
+test "gate G14: max_entries one leaves a single entry after flush" {
+    provide { std.sys.MemFs } {
+        let rt = cicatrix.engine.Runtime.new(cicatrix.engine.Options { max_entries: 1u64 })?
+        defer close14_rt(move rt)
+        assert g14_input(mut rt, "g14_in")
+        assert g14_declare<G14Plus>(mut rt)
+        for i in 0..5u64 {
+            assert g14_set_u64(mut rt, "g14_in", i, i)
+            let _ = g14_get_u64_rt(rt, q14("g14_q"), cicatrix.core.Key.from_u64(i))
+        }
+        let _ = cicatrix.engine.Runtime.flush(mut rt)?
+        assert cicatrix.engine.Runtime.len(rt) == 1u64
+        assert cicatrix.engine.Runtime.stats(rt).evictions == 9u64
+    }
+}
+
+test "gate G14: max_entries equal to the entry count drops nothing" {
+    provide { std.sys.MemFs } {
+        let rt = cicatrix.engine.Runtime.new(cicatrix.engine.Options { max_entries: 4u64 })?
+        defer close14_rt(move rt)
+        assert g14_input(mut rt, "g14_in")
+        assert g14_declare<G14Plus>(mut rt)
+        assert g14_set_u64(mut rt, "g14_in", 0u64, 1u64)
+        assert g14_set_u64(mut rt, "g14_in", 1u64, 2u64)
+        let _ = g14_get_u64_rt(rt, q14("g14_q"), cicatrix.core.Key.from_u64(0u64))
+        let _ = g14_get_u64_rt(rt, q14("g14_q"), cicatrix.core.Key.from_u64(1u64))
+        let before = cicatrix.engine.Runtime.len(rt)
+        let _ = cicatrix.engine.Runtime.flush(mut rt)?
+        assert before == 4u64
+        assert cicatrix.engine.Runtime.len(rt) == 4u64
+        assert cicatrix.engine.Runtime.stats(rt).evictions == 0u64
+    }
+}
+
+test "gate G14: a chain 1000 deep is stack safe and answers within the bound" {
+    provide { std.sys.MemFs } {
+        let rt = cicatrix.engine.Runtime.new(cicatrix.engine.Options {})?
+        defer close14_rt(move rt)
+        assert g14_input(mut rt, "g14_deep_in")
+        assert g14_declare<G14Deep>(mut rt)
+        assert g14_set_u64(mut rt, "g14_deep_in", 0u64, 1u64)
+        let start = std.perf.now_ns()
+        let v = g14_get_u64_rt(rt, q14("g14_deep"), cicatrix.core.Key.from_u64(1000u64))
+        let elapsed = std.perf.now_ns() - start
+        let execs_cold = cicatrix.engine.Runtime.stats(rt).executions
+        let again = g14_get_u64_rt(rt, q14("g14_deep"), cicatrix.core.Key.from_u64(1000u64))
+        let execs_warm = cicatrix.engine.Runtime.stats(rt).executions
+        assert v == 1001u64
+        assert again == 1001u64
+        assert execs_cold >= 1000u64
+        assert execs_warm == execs_cold
+        assert elapsed < 5_000_000_000u64
+    }
+}
+
+test "gate G14: editing the base of a 1000-deep chain recomputes the whole chain" {
+    provide { std.sys.MemFs } {
+        let rt = cicatrix.engine.Runtime.new(cicatrix.engine.Options {})?
+        defer close14_rt(move rt)
+        assert g14_input(mut rt, "g14_deep_in")
+        assert g14_declare<G14Deep>(mut rt)
+        assert g14_set_u64(mut rt, "g14_deep_in", 0u64, 1u64)
+        let _ = g14_get_u64_rt(rt, q14("g14_deep"), cicatrix.core.Key.from_u64(1000u64))
+        assert g14_set_u64(mut rt, "g14_deep_in", 0u64, 7u64)
+        let v = g14_get_u64_rt(rt, q14("g14_deep"), cicatrix.core.Key.from_u64(1000u64))
+        let execs = cicatrix.engine.Runtime.stats(rt).executions
+        assert v == 1007u64
+        assert execs == 2002u64
+    }
+}
+
+test "gate G14: an empty key and the empty-value payload both round-trip" {
+    provide { std.sys.MemFs } {
+        let rt = cicatrix.engine.Runtime.new(cicatrix.engine.Options {})?
+        defer close14_rt(move rt)
+        assert g14_input(mut rt, "g14_echo_in")
+        assert g14_declare<G14Echo>(mut rt)
+        let empty_key = cicatrix.core.Key.from_bytes(Vec.new<u8>().view_of())
+        let empty_val = cicatrix.core.Value.new(Vec.new<u8>())
+        assert g14_set(mut rt, q14("g14_echo_in"), empty_key, empty_val).is_some()
+        let snap = cicatrix.engine.Runtime.snapshot(rt)?
+        defer close14_snap(move snap)
+        let res = g14_get<G14Echo>(snap, empty_key)
+        match res {
+            .Ok(v) => {
+                assert v.bytes.len() == 0u64
+                match cicatrix.core.Value.as_str(v) {
+                    .Some(s) => assert s.len() == 0u64,
+                    .None => assert false,
+                }
+            },
+            .Err(_) => assert false,
+        }
+    }
+}
+
+test "gate G14: a 1 MiB value survives set and read unchanged" {
+    provide { std.sys.MemFs } {
+        let rt = cicatrix.engine.Runtime.new(cicatrix.engine.Options {})?
+        defer close14_rt(move rt)
+        assert g14_input(mut rt, "g14_echo_in")
+        assert g14_declare<G14Echo>(mut rt)
+        let big: Vec<u8> = Vec.with_capacity<u8>(1_048_576u64)
+        let i: u64 = 0u64
+        while i < 1_048_576u64 {
+            big.push((i & 0xffu64).to_u8())
+            i = i + 1u64
+        }
+        assert g14_set(mut rt, q14("g14_echo_in"), cicatrix.core.Key.from_str("big"), cicatrix.core.Value.new(move big)).is_some()
+        let snap = cicatrix.engine.Runtime.snapshot(rt)?
+        defer close14_snap(move snap)
+        let res = g14_get<G14Echo>(snap, cicatrix.core.Key.from_str("big"))
+        match res {
+            .Ok(v) => {
+                assert v.bytes.len() == 1_048_576u64
+                assert v.bytes[0u64] == 0u8
+                assert v.bytes[1_048_575u64] == 255u8
+            },
+            .Err(_) => assert false,
+        }
+    }
+}
+
+test "gate G14: non-UTF-8 key bytes and value bytes round-trip as opaque data" {
+    provide { std.sys.MemFs } {
+        let rt = cicatrix.engine.Runtime.new(cicatrix.engine.Options {})?
+        defer close14_rt(move rt)
+        assert g14_input(mut rt, "g14_echo_in")
+        assert g14_declare<G14Echo>(mut rt)
+        let raw_key: Vec<u8> = Vec.with_capacity<u8>(5u64)
+        raw_key.push_byte(255u8)
+        raw_key.push_byte(254u8)
+        raw_key.push_byte(0u8)
+        raw_key.push_byte(128u8)
+        raw_key.push_byte(127u8)
+        let raw_val: Vec<u8> = Vec.with_capacity<u8>(3u64)
+        raw_val.push_byte(255u8)
+        raw_val.push_byte(0u8)
+        raw_val.push_byte(192u8)
+        let key = cicatrix.core.Key.from_bytes(raw_key.view_of())
+        assert g14_set(mut rt, q14("g14_echo_in"), key, cicatrix.core.Value.new(move raw_val)).is_some()
+        let snap = cicatrix.engine.Runtime.snapshot(rt)?
+        defer close14_snap(move snap)
+        let res = g14_get<G14Echo>(snap, key)
+        let miss = g14_get<G14Echo>(snap, cicatrix.core.Key.from_bytes(Vec.with_capacity<u8>(0u64).view_of()))
+        match res {
+            .Ok(v) => {
+                assert v.bytes.len() == 3u64
+                assert v.bytes[0u64] == 255u8
+                assert cicatrix.core.Value.as_str(v) is .None
+            },
+            .Err(_) => assert false,
+        }
+        match miss {
+            .Err(cicatrix.core.Error.MissingInput { .. }) => assert true,
+            _ => assert false,
+        }
+    }
+}
+
+test "gate G14: unicode query names work in set, get, explain and dot" {
+    provide { std.sys.MemFs } {
+        let rt = cicatrix.engine.Runtime.new(cicatrix.engine.Options {})?
+        defer close14_rt(move rt)
+        assert g14_input(mut rt, "g14_entrée_λ")
+        assert g14_declare<G14Uni>(mut rt)
+        assert g14_set_u64(mut rt, "g14_entrée_λ", 0u64, 6u64)
+        let v = g14_get_u64_rt(rt, q14("g14_résultat_λ"), cicatrix.core.Key.from_u64(0u64))
+        let tr = cicatrix.engine.Runtime.explain(rt, q14("g14_résultat_λ"), cicatrix.core.Key.from_u64(0u64))?
+        let dot = cicatrix.engine.Runtime.dot(rt)
+        assert v == 7u64
+        assert tr.query.name == "g14_résultat_λ"
+        assert dot.contains("g14_résultat_λ#1")
+    }
+}
+
+test "gate G14: Runtime.dot emits one edge per dependency even after repeated reads" {
+    provide { std.sys.MemFs } {
+        let rt = cicatrix.engine.Runtime.new(cicatrix.engine.Options {})?
+        defer close14_rt(move rt)
+        assert g14_input(mut rt, "g14_da")
+        assert g14_input(mut rt, "g14_dc")
+        assert g14_declare<G14Dot>(mut rt)
+        assert g14_set_u64(mut rt, "g14_da", 0u64, 1u64)
+        assert g14_set_u64(mut rt, "g14_dc", 0u64, 2u64)
+        let _ = g14_get_u64_rt(rt, q14("g14_dot"), cicatrix.core.Key.from_u64(0u64))
+        let dot = cicatrix.engine.Runtime.dot(rt)
+        for line in dot.lines() {
+            if line.contains("g14_dot#1") && line.contains("->") {
+                let _ = line
+            }
+        }
+        let edges: u64 = g14_count_edges(dot)
+        assert edges == 2u64
+    }
+}
+
+priv fn g14_count_edges(dot: str) -> u64 {
+    let n: u64 = 0u64
+    for line in dot.lines() {
+        if line.contains("->") { n = n + 1u64 }
+    }
+    n
+}
+
+test "gate G14: update through a stale snapshot does not lose a newer cached value" {
+    provide { std.sys.MemFs } {
+        let rt = cicatrix.engine.Runtime.new(cicatrix.engine.Options {})?
+        defer close14_rt(move rt)
+        assert g14_input(mut rt, "g14_pin_in")
+        assert g14_declare<G14Pin>(mut rt)
+        assert g14_set_u64(mut rt, "g14_pin_in", 0u64, 10u64)
+        let s1 = cicatrix.engine.Runtime.snapshot(rt)?
+        defer close14_snap(move s1)
+        let first = g14_get<G14Pin>(s1, cicatrix.core.Key.from_u64(0u64))
+        assert g14_val(first, 0u64) == 20u64
+        assert g14_set_u64(mut rt, "g14_pin_in", 0u64, 20u64)
+        let s2 = cicatrix.engine.Runtime.snapshot(rt)?
+        defer close14_snap(move s2)
+        let fresh = g14_get<G14Pin>(s2, cicatrix.core.Key.from_u64(0u64))
+        let again_old = g14_get<G14Pin>(s1, cicatrix.core.Key.from_u64(0u64))
+        let again_new = g14_get<G14Pin>(s2, cicatrix.core.Key.from_u64(0u64))
+        assert g14_val(fresh, 0u64) == 40u64
+        assert g14_val(again_old, 0u64) == 20u64
+        assert g14_val(again_new, 0u64) == 40u64
+    }
+}
