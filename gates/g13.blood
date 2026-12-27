@@ -1,0 +1,166 @@
+namespace cicatrix.gates
+
+// Gate G13 — perf lane re-run of the R10 shortfall workloads: B1, B4, B5, B6, B7.
+
+priv fn g13_load() -> Map<str, u64> needs { std.sys.Fs } {
+    let out: Map<str, u64> = Map.new<str, u64>()
+    let text: str = try {
+        std.sys.Fs.read_text("slo.toml")?
+    } catch {
+        e => { let _ = e; "" }
+    }
+    for line in text.lines() {
+        let t: str = line.trim()
+        if t.len() > 0u64 {
+            if !t.starts_with("#") {
+                let eq: u64 = t.find("=") ?? 0u64
+                if eq > 0u64 && eq < t.len() {
+                    let k: str = t[0u64..eq].trim()
+                    let v: str = t[eq + 1u64..t.len()].trim()
+                    let n: u64 = std.num.parse_u64(v) ?? 0u64
+                    out.insert(k, n)
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn g13_get(slo: Map<str, u64>, key: str) -> u64 {
+    slo.lookup(key) ?? 0u64
+}
+
+priv fn g13_close_rt(move rt: cicatrix.engine.Runtime) needs { std.sys.Fs } {
+    let _ = try { cicatrix.engine.Runtime.close(move rt)? } catch { e => { let _ = e; 0u64 } }
+}
+
+priv fn g13_close_snap(move snap: cicatrix.engine.Snapshot) {
+    cicatrix.engine.Snapshot.close(move snap)
+}
+
+priv fn g13_as_u64(v: cicatrix.core.Value, d: u64) -> u64 {
+    match cicatrix.core.Value.as_u64(v) {
+        .Some(n) => n,
+        .None => d,
+    }
+}
+
+@derive(Copy)
+priv struct G13Q {}
+impl cicatrix.engine.Query for G13Q {
+    fn spec() -> cicatrix.core.Spec {
+        cicatrix.core.Spec { name: "g13_q", version: 1u32, kind: .Derived, durability: .Low }
+    }
+    fn compute(db: cicatrix.engine.Db, key: cicatrix.core.Key) -> cicatrix.core.Value fails { cicatrix.core.Error } {
+        let v = cicatrix.engine.Db.get_by(db, cicatrix.core.QueryId { name: "g13_in", version: 1u32 }, key)?
+        cicatrix.core.Value.from_u64(g13_as_u64(v, 0u64) + 1u64)
+    }
+}
+
+/// One warm hit with the allocation floor of ADR-001: only the returned value is allocated.
+@budget(max_heap_allocs: 1)
+priv fn g13_hit_once(snap: cicatrix.engine.Snapshot, key: cicatrix.core.Key) -> u64 {
+    let res: Result<cicatrix.core.Value, cicatrix.core.Error> = try {
+        Result.Ok(cicatrix.engine.Snapshot.get<G13Q>(snap, key)?)
+    } catch {
+        e => Result.Err(e)
+    }
+    match res {
+        .Ok(v) => g13_as_u64(v, 9999u64),
+        .Err(_) => 9999u64,
+    }
+}
+
+priv fn g13_b1_alloc_probe() -> u64 needs { std.sys.Fs } {
+    let out: u64 = try {
+        let rt: cicatrix.engine.Runtime = cicatrix.engine.Runtime.new(cicatrix.engine.Options {})?
+        defer g13_close_rt(move rt)
+        let input: cicatrix.core.QueryId = cicatrix.engine.Runtime.input(mut rt, cicatrix.core.Spec {
+            name: "g13_in", version: 1u32, kind: .Input, durability: .Low,
+        })?
+        let _ = cicatrix.engine.Runtime.declare<G13Q>(mut rt)?
+        let _ = cicatrix.engine.Runtime.set(mut rt, input, cicatrix.core.Key.from_u64(0u64), cicatrix.core.Value.from_u64(1u64))?
+        let snap: cicatrix.engine.Snapshot = cicatrix.engine.Runtime.snapshot(rt)?
+        defer g13_close_snap(move snap)
+        let warm = cicatrix.engine.Snapshot.get<G13Q>(snap, cicatrix.core.Key.from_u64(0u64))?
+        let _ = warm
+        g13_hit_once(snap, cicatrix.core.Key.from_u64(0u64))
+    } catch {
+        e => { let _ = e; 0u64 }
+    }
+    out
+}
+
+test "gate G13: B1 warm hits meet the ns/hit SLO within the one-allocation floor" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let slo: Map<str, u64> = g13_load()
+        let o: cicatrix.bench.B1Outcome = cicatrix.bench.b1_warm()?
+        let per: u64 = if o.hits == 0u64 { 999_999_999u64 } else { o.nanos / o.hits }
+        assert o.entries == g13_get(slo, "b1_entries")
+        assert o.hits == g13_get(slo, "b1_hits")
+        assert o.built
+        let probe: u64 = g13_b1_alloc_probe()
+        assert probe == 2u64
+        assert per <= g13_get(slo, "b1_max_ns_per_hit")
+    }
+}
+
+test "gate G13: B4 100k-node graph edit recomputes at most 0.5% of cold and hits 99.5%" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let slo: Map<str, u64> = g13_load()
+        let o: cicatrix.bench.B4Outcome = cicatrix.bench.b4_edit()?
+        let hits: u64 = if o.nodes >= o.edit_executions { o.nodes - o.edit_executions } else { 0u64 }
+        assert o.nodes == g13_get(slo, "b4_nodes")
+        assert o.cold_executions == o.nodes
+        assert o.edit_executions <= g13_get(slo, "b4_max_executions")
+        assert o.edit_executions * 1000u64 <= o.cold_executions * g13_get(slo, "b4_max_cold_permille")
+        assert hits * 1000u64 >= o.nodes * g13_get(slo, "b4_min_hit_permille")
+        assert !o.same_value
+    }
+}
+
+test "gate G13: B5 eight fibers on eight 5k chains beat one fiber by at least 3x" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let slo: Map<str, u64> = g13_load()
+        let o: cicatrix.bench.B5Outcome = cicatrix.bench.b5_parallel()?
+        let speedup_milli: u64 = if o.parallel_nanos == 0u64 { 0u64 } else { o.serial_nanos * 1000u64 / o.parallel_nanos }
+        assert o.matched
+        assert o.serial_sum == 100_160_000u64
+        assert speedup_milli >= g13_get(slo, "b5_min_speedup_milli")
+    }
+}
+
+test "gate G13: B6 restores a 10k-entry store within the restore budget and executes at most 1% of cold" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let slo: Map<str, u64> = g13_load()
+        let o: cicatrix.bench.B6Outcome = cicatrix.bench.b6_restore()?
+        assert o.entries == g13_get(slo, "b6_entries")
+        assert o.cold_executions == o.entries - 1u64
+        assert o.restore_nanos <= g13_get(slo, "b6_max_restore_ms") * 1_000_000u64
+        assert o.warm_executions * 1000u64 <= o.cold_executions * g13_get(slo, "b6_max_cold_permille")
+        assert o.value_ok
+    }
+}
+
+test "gate G13: B7 cycle detection 100 frames deep returns Error.Cycle within the cycle budget" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let slo: Map<str, u64> = g13_load()
+        let o: cicatrix.bench.B7Outcome = cicatrix.bench.b7_cycle()?
+        assert o.depth == g13_get(slo, "b7_depth")
+        assert o.is_cycle
+        assert o.path_len == o.depth + 1u64
+        assert o.nanos <= g13_get(slo, "b7_max_cycle_ns")
+    }
+}
+
+test "gate G13: slo.toml thresholds parse with the ADR-backed values" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let slo: Map<str, u64> = g13_load()
+        assert g13_get(slo, "b1_max_ns_per_hit") == 300u64
+        assert g13_get(slo, "b1_max_heap_allocs") == 1u64
+        assert g13_get(slo, "b4_max_executions") == 500u64
+        assert g13_get(slo, "b5_min_speedup_milli") == 3000u64
+        assert g13_get(slo, "b6_max_restore_ms") == 300u64
+        assert g13_get(slo, "b7_max_cycle_ns") == 300000u64
+    }
+}
