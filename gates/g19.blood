@@ -1,0 +1,355 @@
+namespace cicatrix.gates
+
+// Gate G19 — concurrency stress and engine fuzzing: 20 fibers mixing Runtime.set, snapshots,
+// Runtime.cancel, eviction caps and restores over shared seeded DAGs, random cyclic DAGs bounded
+// by a per-case timeout, random eviction pressure mid-validation and random snapshot lifetimes.
+// Every answer is compared against the naive oracle (gates/model.blood).
+
+priv fn g19_close_ss(move ss: cicatrix.engine.SharedSnapshot) {
+    cicatrix.engine.SharedSnapshot.close(move ss)
+}
+
+priv fn g19_same_dag(a: ModelDag, b: ModelDag) -> bool {
+    if a.nodes.len() != b.nodes.len() { return false }
+    if a.inputs.len() != b.inputs.len() { return false }
+    for i in 0..a.nodes.len() {
+        let an: ModelNodeSpec = a.nodes[i].clone()
+        let bn: ModelNodeSpec = b.nodes[i].clone()
+        if an.is_input != bn.is_input || an.op != bn.op || an.degree != bn.degree || an.child1 != bn.child1 || an.child2 != bn.child2 {
+            return false
+        }
+    }
+    for i in 0..a.inputs.len() {
+        if a.inputs[i] != b.inputs[i] { return false }
+    }
+    true
+}
+
+
+priv fn g19_acyclic_snapshot(dag: ModelDag, seed: u64) -> cicatrix.engine.SharedSnapshot needs { std.sys.Fs } fails { cicatrix.core.Error } {
+    let rt: cicatrix.engine.Runtime = cicatrix.engine.Runtime.new(cicatrix.engine.Options { max_entries: dag.nodes.len() })?
+    defer stress_close_rt(move rt)
+    stress_configure(mut rt, dag)?
+    let _ = model_seed_inputs(mut rt, dag, seed)?
+    cicatrix.engine.Runtime.shared_snapshot(rt)?
+}
+
+priv fn g19_cyclic_snapshot(dag: ModelDag) -> cicatrix.engine.SharedSnapshot needs { std.sys.Fs } fails { cicatrix.core.Error } {
+    let rt: cicatrix.engine.Runtime = stress_cycle_runtime(dag)?
+    defer stress_close_rt(move rt)
+    cicatrix.engine.Runtime.shared_snapshot(rt)?
+}
+
+// ---------------------------------------------------------------------------------------------
+// Fixture determinism.
+// ---------------------------------------------------------------------------------------------
+
+test "gate G19: the stress fixtures replay identically from a fixed seed" {
+    let a: ModelDag = model_generate(0x19a1u64, 32u64)
+    let b: ModelDag = model_generate(0x19a1u64, 32u64)
+    assert g19_same_dag(a, b)
+    let c1: StressCycleCase = stress_cycle_case(0x19c1u64)
+    let c2: StressCycleCase = stress_cycle_case(0x19c1u64)
+    assert c1.cycle_len == c2.cycle_len
+    assert g19_same_dag(c1.dag, c2.dag)
+    assert stress_value(0x19ddu64, 3u64) == stress_value(0x19ddu64, 3u64)
+    let d: ModelDag = model_generate(0x19a2u64, 32u64)
+    assert g19_same_dag(a, d) == false
+}
+
+test "gate G19: the stress generator stays topological with fan-in at most two and inputs present" {
+    let ok: bool = true
+    for k in 0..24u64 {
+        let dag: ModelDag = model_generate(0x19e0u64 + k, 10u64 + k)
+        if dag.inputs.len() == 0u64 { ok = false }
+        for i in 0..dag.nodes.len() {
+            let spec: ModelNodeSpec = dag.nodes[i].clone()
+            if !spec.is_input {
+                if spec.child1 >= i { ok = false }
+                if spec.degree == 2u8 && spec.child2 >= i { ok = false }
+                if spec.degree < 1u8 || spec.degree > 2u8 { ok = false }
+            }
+        }
+    }
+    assert ok
+}
+
+// ---------------------------------------------------------------------------------------------
+// 20-fiber mixed workloads.
+// ---------------------------------------------------------------------------------------------
+
+test "gate G19: 20 fibers mixing sets, snapshots and eviction flushes answer the oracle" {
+    provide { std.sys.MemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dag: ModelDag = model_generate(0x19b0u64, 24u64)
+        let counts: StressCounts = stress_run20("", dag, 0x19b0u64, 90u64)
+        assert counts.bad == 0u64
+        assert counts.ok > 0u64
+        assert counts.sets > 0u64
+        assert counts.flushes > 0u64
+    }
+}
+
+test "gate G19: an eviction cap equal to the host entries drops derived entries but keeps answers exact" {
+    provide { std.sys.MemFs } {
+        let dag: ModelDag = model_generate(0x19b1u64, 16u64)
+        let rt: cicatrix.engine.Runtime = cicatrix.engine.Runtime.new(cicatrix.engine.Options { max_entries: dag.nodes.len() })?
+        defer stress_close_rt(move rt)
+        stress_configure(mut rt, dag)?
+        let _ = model_seed_inputs(mut rt, dag, 0x19b1u64)?
+        let s1: cicatrix.engine.Snapshot = cicatrix.engine.Runtime.snapshot(rt)?
+        let st1: u64 = stress_read_snap(s1, dag)
+        cicatrix.engine.Snapshot.close(move s1)
+        assert st1 == STRESS_OK
+        let before: u64 = cicatrix.engine.Runtime.len(rt)
+        let _evicted: u64 = cicatrix.engine.Runtime.flush(mut rt)?
+        let stats: cicatrix.obs.Stats = cicatrix.engine.Runtime.stats(rt)
+        let after: u64 = cicatrix.engine.Runtime.len(rt)
+        assert stats.evictions > 0u64
+        assert after <= dag.nodes.len()
+        assert before > after
+        let s2: cicatrix.engine.Snapshot = cicatrix.engine.Runtime.snapshot(rt)?
+        let st2: u64 = stress_read_snap(s2, dag)
+        cicatrix.engine.Snapshot.close(move s2)
+        assert st2 == STRESS_OK
+    }
+}
+
+test "gate G19: Runtime.cancel cancels held snapshots and a later set revives fresh ones" {
+    provide { std.sys.MemFs } {
+        let dag: ModelDag = model_generate(0x19c0u64, 20u64)
+        let rt: cicatrix.engine.Runtime = cicatrix.engine.Runtime.new(cicatrix.engine.Options { max_entries: dag.nodes.len() })?
+        defer stress_close_rt(move rt)
+        stress_configure(mut rt, dag)?
+        let _ = model_seed_inputs(mut rt, dag, 0x19c0u64)?
+        let old: cicatrix.engine.SharedSnapshot = cicatrix.engine.Runtime.shared_snapshot(rt)?
+        defer g19_close_ss(move old)
+        assert stress_read_shared(old, dag) == STRESS_OK
+        cicatrix.engine.Runtime.cancel(rt)
+        assert stress_read_shared(old, dag) == STRESS_CANCELLED
+        let id: u64 = dag.inputs[0u64]
+        let _ = cicatrix.engine.Runtime.set(mut rt, model_input_id(), cicatrix.core.Key.from_u64(id), cicatrix.core.Value.from_u64(987_654_321u64))?
+        let fresh: cicatrix.engine.SharedSnapshot = cicatrix.engine.Runtime.shared_snapshot(rt)?
+        defer g19_close_ss(move fresh)
+        assert stress_read_shared(fresh, dag) == STRESS_OK
+        assert stress_read_shared(old, dag) == STRESS_CANCELLED
+    }
+}
+
+test "gate G19: 20 fibers with cancel mixed in keep every non-cancelled answer exact" {
+    provide { std.sys.MemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dag: ModelDag = model_generate(0x19c1u64, 22u64)
+        let counts: StressCounts = stress_run20("", dag, 0x19c1u64, 120u64)
+        assert counts.bad == 0u64
+        assert counts.ok > 0u64
+        assert counts.sets > 0u64
+        assert counts.flushes > 0u64
+    }
+}
+
+test "gate G19: 20 fibers mix sets, snapshots, cancel, eviction caps and a restore" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("cicatrix-g19-stress")?
+        let dir: str = std.r#test.TempDir.path(tmp)
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dag: ModelDag = model_generate(0x19a5u64, 20u64)
+        let counts: StressCounts = stress_run20(dir, dag, 0x19a5u64, 100u64)
+        assert counts.bad == 0u64
+        assert counts.ok > 0u64
+        assert counts.sets > 0u64
+        assert counts.flushes > 0u64
+        let f0dir: str = std.path.join(dir, "f0")
+        let rt: cicatrix.engine.Runtime = cicatrix.engine.Runtime.new(cicatrix.engine.Options { dir: f0dir.clone(), max_entries: dag.nodes.len() })?
+        defer stress_close_rt(move rt)
+        assert cicatrix.engine.Runtime.len(rt) > 0u64
+        let _ = cicatrix.engine.Runtime.declare<StressModelNode>(mut rt)?
+        let _ = cicatrix.engine.Runtime.input(mut rt, cicatrix.core.Spec { name: "model_input", version: 1u32, kind: .Input, durability: .High })?
+        let _ = cicatrix.engine.Runtime.input(mut rt, cicatrix.core.Spec { name: "model_spec", version: 1u32, kind: .Input, durability: .High })?
+        let snap: cicatrix.engine.Snapshot = cicatrix.engine.Runtime.snapshot(rt)?
+        let st: u64 = stress_read_snap(snap, dag)
+        cicatrix.engine.Snapshot.close(move snap)
+        assert st == STRESS_OK
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Snapshot lifetimes and eviction pressure.
+// ---------------------------------------------------------------------------------------------
+
+test "gate G19: random snapshot lifetimes stay oracle-correct after later sets and evictions" {
+    provide { std.sys.MemFs } {
+        let checked: u64 = stress_lifetimes(0x1951u64, 22u64)?
+        assert checked == 7u64
+        let checked2: u64 = stress_lifetimes(0x1952u64, 30u64)?
+        assert checked2 == 7u64
+        let checked3: u64 = stress_lifetimes(0x1953u64, 12u64)?
+        assert checked3 == 7u64
+    }
+}
+
+test "gate G19: random eviction pressure on every round leaves every answer unchanged" {
+    provide { std.sys.MemFs } {
+        let total: u64 = 0u64
+        for k in 0..8u64 {
+            let n: u64 = 10u64 + (k * 3u64)
+            let got: u64 = stress_eviction_rounds(0x19e0u64 + k, n, 5u64)?
+            assert got == 5u64
+            total = total + got
+        }
+        assert total == 40u64
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Cyclic DAG fuzzing under a per-case timeout.
+// ---------------------------------------------------------------------------------------------
+
+test "gate G19: random cyclic DAGs return Error.Cycle within the timeout and never hang" {
+    provide { std.sys.MemFs } {
+        let cases: u64 = 0u64
+        for k in 0..32u64 {
+            let case: StressCycleCase = stress_cycle_case(0x1c00u64 + k)
+            let rt: cicatrix.engine.Runtime = stress_cycle_runtime(case.dag)?
+            defer stress_close_rt(move rt)
+            let ss: cicatrix.engine.SharedSnapshot = cicatrix.engine.Runtime.shared_snapshot(rt)?
+            defer g19_close_ss(move ss)
+            let start: u64 = std.perf.now_ns()
+            let plen: u64 = stress_cycle_probe(ss)
+            let elapsed: u64 = std.perf.now_ns() - start
+            assert plen == case.cycle_len + 1u64
+            assert elapsed < 2_000_000_000u64
+            cases = cases + 1u64
+        }
+        assert cases == 32u64
+    }
+}
+
+test "gate G19: cycles of every length 1..16 report the closing path within the timeout" {
+    provide { std.sys.MemFs } {
+        let lengths: u64 = 0u64
+        for len in 1u64..17u64 {
+            let dag: ModelDag = stress_cycle_of_len(0x1d00u64 + len, len)
+            let rt: cicatrix.engine.Runtime = stress_cycle_runtime(dag)?
+            defer stress_close_rt(move rt)
+            let ss: cicatrix.engine.SharedSnapshot = cicatrix.engine.Runtime.shared_snapshot(rt)?
+            defer g19_close_ss(move ss)
+            let start: u64 = std.perf.now_ns()
+            let plen: u64 = stress_cycle_probe(ss)
+            let elapsed: u64 = std.perf.now_ns() - start
+            assert plen == len + 1u64
+            assert elapsed < 2_000_000_000u64
+            lengths = lengths + 1u64
+        }
+        assert lengths == 16u64
+    }
+}
+
+test "gate G19: the engine leaves the stack intact after a cycle and answers the next DAG" {
+    provide { std.sys.MemFs } {
+        let cyc: StressCycleCase = stress_cycle_case(0x1e00u64)
+        let rt: cicatrix.engine.Runtime = stress_cycle_runtime(cyc.dag)?
+        defer stress_close_rt(move rt)
+        let ss1: cicatrix.engine.SharedSnapshot = cicatrix.engine.Runtime.shared_snapshot(rt)?
+        let plen: u64 = stress_cycle_probe(ss1)
+        g19_close_ss(move ss1)
+        assert plen == cyc.cycle_len + 1u64
+        let ss1b: cicatrix.engine.SharedSnapshot = cicatrix.engine.Runtime.shared_snapshot(rt)?
+        let plen_b: u64 = stress_cycle_probe(ss1b)
+        g19_close_ss(move ss1b)
+        assert plen_b == cyc.cycle_len + 1u64
+        let dag: ModelDag = model_generate(0x1e01u64, 14u64)
+        model_install(mut rt, dag)?
+        let _ = model_seed_inputs(mut rt, dag, 0x1e01u64)?
+        let snap: cicatrix.engine.Snapshot = cicatrix.engine.Runtime.snapshot(rt)?
+        let st: u64 = stress_read_snap(snap, dag)
+        cicatrix.engine.Snapshot.close(move snap)
+        assert st == STRESS_OK
+    }
+}
+
+test "gate G19: 20 fibers mixing acyclic oracle reads and cyclic errors keep both correct" {
+    provide { std.sys.MemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dag: ModelDag = model_generate(0x1f00u64, 18u64)
+        let ssa: cicatrix.engine.SharedSnapshot = g19_acyclic_snapshot(dag, 0x1f00u64)?
+        defer g19_close_ss(move ssa)
+        let cyc: StressCycleCase = stress_cycle_case(0x1f01u64)
+        let ssc: cicatrix.engine.SharedSnapshot = g19_cyclic_snapshot(cyc.dag)?
+        defer g19_close_ss(move ssc)
+        let target: u64 = cyc.cycle_len + 1u64
+        let total: u64 = scope {
+            let f0 = fork { if stress_read_shared(ssa, dag) == STRESS_OK && stress_cycle_probe(ssc) == target { 1u64 } else { 0u64 } }
+            let f1 = fork { if stress_read_shared(ssa, dag) == STRESS_OK && stress_cycle_probe(ssc) == target { 1u64 } else { 0u64 } }
+            let f2 = fork { if stress_read_shared(ssa, dag) == STRESS_OK && stress_cycle_probe(ssc) == target { 1u64 } else { 0u64 } }
+            let f3 = fork { if stress_read_shared(ssa, dag) == STRESS_OK && stress_cycle_probe(ssc) == target { 1u64 } else { 0u64 } }
+            let f4 = fork { if stress_read_shared(ssa, dag) == STRESS_OK && stress_cycle_probe(ssc) == target { 1u64 } else { 0u64 } }
+            let f5 = fork { if stress_read_shared(ssa, dag) == STRESS_OK && stress_cycle_probe(ssc) == target { 1u64 } else { 0u64 } }
+            let f6 = fork { if stress_read_shared(ssa, dag) == STRESS_OK && stress_cycle_probe(ssc) == target { 1u64 } else { 0u64 } }
+            let f7 = fork { if stress_read_shared(ssa, dag) == STRESS_OK && stress_cycle_probe(ssc) == target { 1u64 } else { 0u64 } }
+            let f8 = fork { if stress_read_shared(ssa, dag) == STRESS_OK && stress_cycle_probe(ssc) == target { 1u64 } else { 0u64 } }
+            let f9 = fork { if stress_read_shared(ssa, dag) == STRESS_OK && stress_cycle_probe(ssc) == target { 1u64 } else { 0u64 } }
+            let f10 = fork { if stress_read_shared(ssa, dag) == STRESS_OK && stress_cycle_probe(ssc) == target { 1u64 } else { 0u64 } }
+            let f11 = fork { if stress_read_shared(ssa, dag) == STRESS_OK && stress_cycle_probe(ssc) == target { 1u64 } else { 0u64 } }
+            let f12 = fork { if stress_read_shared(ssa, dag) == STRESS_OK && stress_cycle_probe(ssc) == target { 1u64 } else { 0u64 } }
+            let f13 = fork { if stress_read_shared(ssa, dag) == STRESS_OK && stress_cycle_probe(ssc) == target { 1u64 } else { 0u64 } }
+            let f14 = fork { if stress_read_shared(ssa, dag) == STRESS_OK && stress_cycle_probe(ssc) == target { 1u64 } else { 0u64 } }
+            let f15 = fork { if stress_read_shared(ssa, dag) == STRESS_OK && stress_cycle_probe(ssc) == target { 1u64 } else { 0u64 } }
+            let f16 = fork { if stress_read_shared(ssa, dag) == STRESS_OK && stress_cycle_probe(ssc) == target { 1u64 } else { 0u64 } }
+            let f17 = fork { if stress_read_shared(ssa, dag) == STRESS_OK && stress_cycle_probe(ssc) == target { 1u64 } else { 0u64 } }
+            let f18 = fork { if stress_read_shared(ssa, dag) == STRESS_OK && stress_cycle_probe(ssc) == target { 1u64 } else { 0u64 } }
+            let f19 = fork { if stress_read_shared(ssa, dag) == STRESS_OK && stress_cycle_probe(ssc) == target { 1u64 } else { 0u64 } }
+            let j0 = std.tasks.Task.join_ok(move f0)
+            let j1 = std.tasks.Task.join_ok(move f1)
+            let j2 = std.tasks.Task.join_ok(move f2)
+            let j3 = std.tasks.Task.join_ok(move f3)
+            let j4 = std.tasks.Task.join_ok(move f4)
+            let j5 = std.tasks.Task.join_ok(move f5)
+            let j6 = std.tasks.Task.join_ok(move f6)
+            let j7 = std.tasks.Task.join_ok(move f7)
+            let j8 = std.tasks.Task.join_ok(move f8)
+            let j9 = std.tasks.Task.join_ok(move f9)
+            let j10 = std.tasks.Task.join_ok(move f10)
+            let j11 = std.tasks.Task.join_ok(move f11)
+            let j12 = std.tasks.Task.join_ok(move f12)
+            let j13 = std.tasks.Task.join_ok(move f13)
+            let j14 = std.tasks.Task.join_ok(move f14)
+            let j15 = std.tasks.Task.join_ok(move f15)
+            let j16 = std.tasks.Task.join_ok(move f16)
+            let j17 = std.tasks.Task.join_ok(move f17)
+            let j18 = std.tasks.Task.join_ok(move f18)
+            let j19 = std.tasks.Task.join_ok(move f19)
+            j0 + j1 + j2 + j3 + j4 + j5 + j6 + j7 + j8 + j9 + j10 + j11 + j12 + j13 + j14 + j15 + j16 + j17 + j18 + j19
+        }
+        assert total == 20u64
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Deterministic scheduler replay (M1 style): inline forks replay to identical counters.
+// ---------------------------------------------------------------------------------------------
+
+test "gate G19: the deterministic scheduler replays the seeded stress workload to identical counters" {
+    provide { std.sys.MemFs, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let dag: ModelDag = model_generate(0x19f0u64, 18u64)
+        let a: StressCounts = stress_fiber("", dag, 0x19f0u64, 0u64, 40u64)
+        let b: StressCounts = stress_fiber("", dag, 0x19f0u64, 0u64, 40u64)
+        assert a.reads == b.reads
+        assert a.ok == b.ok
+        assert a.bad == b.bad
+        assert a.sets == b.sets
+        assert a.flushes == b.flushes
+        assert a.bad == 0u64
+        assert a.ok > 0u64
+    }
+}
+
+test "gate G19: three fresh pool-backed stress runs check every answer against the oracle" {
+    provide { std.sys.MemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let total_ok: u64 = 0u64
+        for k in 0..3u64 {
+            let dag: ModelDag = model_generate(0x1980u64 + k, 16u64)
+            let counts: StressCounts = stress_run20("", dag, 0x1980u64 + k, 60u64)
+            assert counts.bad == 0u64
+            total_ok = total_ok + counts.ok
+        }
+        assert total_ok >= 30u64
+    }
+}

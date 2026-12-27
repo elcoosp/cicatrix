@@ -1,0 +1,522 @@
+namespace cicatrix.gates
+
+// Helpers for gate G19 (R19: concurrency stress and engine fuzzing): a shared seeded model DAG,
+// oracle-checked reads over shared snapshots, a 20-fiber workload (1 writer + 19 readers) over a
+// snapshot queue, cyclic DAG generators, and random eviction/snapshot-lifetime fixtures.
+
+pub const STRESS_OK: u64 = 0u64
+pub const STRESS_CANCELLED: u64 = 1u64
+pub const STRESS_BAD: u64 = 2u64
+
+/// Per-fiber counters for the concurrent stress workload.
+pub struct StressCounts {
+    pub reads: u64
+    pub ok: u64
+    pub cancelled: u64
+    pub bad: u64
+    pub sets: u64
+    pub flushes: u64
+}
+
+/// Merges two counter sets.
+pub fn stress_add(a: StressCounts, b: StressCounts) -> StressCounts {
+    StressCounts {
+        reads: a.reads + b.reads,
+        ok: a.ok + b.ok,
+        cancelled: a.cancelled + b.cancelled,
+        bad: a.bad + b.bad,
+        sets: a.sets + b.sets,
+        flushes: a.flushes + b.flushes,
+    }
+}
+
+
+/// The derived query used by the stress fixtures. It reads the same `model_spec` descriptors as
+/// `ModelDerived` but fetches derived children through `Db.get<StressModelNode>`, which carries
+/// its compute function so it also works through a `SharedSnapshot` (where `defs` are empty).
+pub struct StressModelNode {}
+
+priv fn stress_read_child(db: cicatrix.engine.Db, kind: u8, id: u64) -> u64 fails { cicatrix.core.Error } {
+    let v: cicatrix.core.Value = if kind == 0u8 {
+        cicatrix.engine.Db.get_by(db, model_input_id(), cicatrix.core.Key.from_u64(id))?
+    } else {
+        cicatrix.engine.Db.get<StressModelNode>(db, cicatrix.core.Key.from_u64(id))?
+    }
+    match cicatrix.core.Value.as_u64(v) {
+        .Some(n) => n,
+        .None => fail .BadValue { query: model_node_id(), why: "stress child value is not a u64" },
+    }
+}
+
+impl cicatrix.engine.Query for StressModelNode {
+    fn spec() -> cicatrix.core.Spec {
+        cicatrix.core.Spec { name: "model_node", version: 1u32, kind: .Derived, durability: .Low }
+    }
+    fn compute(db: cicatrix.engine.Db, key: cicatrix.core.Key) -> cicatrix.core.Value fails { cicatrix.core.Error } {
+        let own: u64 = match cicatrix.core.decode_u64(key.bytes.view_of()) {
+            .Some(v) => v,
+            .None => fail .BadValue { query: model_node_id(), why: "stress node key is not a u64" },
+        }
+        let desc_v: cicatrix.core.Value = cicatrix.engine.Db.get_by(db, model_spec_id(), cicatrix.core.Key.from_u64(own))?
+        let desc: Vec<u8> = desc_v.bytes.clone()
+        if desc.len() != 20u64 {
+            fail .BadValue { query: model_node_id(), why: "stress descriptor has the wrong length" }
+        }
+        let op: u8 = desc[0u64]
+        let degree: u8 = desc[1u64]
+        let c1_kind: u8 = desc[2u64]
+        let c2_kind: u8 = desc[3u64]
+        let c1: u64 = match cicatrix.core.decode_u64(desc.view_of()[4u64 .. 12u64]) {
+            .Some(v) => v,
+            .None => fail .BadValue { query: model_node_id(), why: "stress child1 is malformed" },
+        }
+        let c2: u64 = match cicatrix.core.decode_u64(desc.view_of()[12u64 .. 20u64]) {
+            .Some(v) => v,
+            .None => fail .BadValue { query: model_node_id(), why: "stress child2 is malformed" },
+        }
+        let a: u64 = stress_read_child(db, c1_kind, c1)?
+        let b: u64 = if degree == 2u8 { stress_read_child(db, c2_kind, c2)? } else { 0u64 }
+        cicatrix.core.Value.from_u64(model_apply(op, degree, a, b))
+    }
+}
+
+/// Configures a runtime for one stress DAG with High-durability host inputs so an eviction cap
+/// equal to `dag.nodes.len()` drops only derived entries and never the descriptors or inputs.
+pub fn stress_configure(mut rt: cicatrix.engine.Runtime, dag: ModelDag) -> () fails { cicatrix.core.Error } {
+    let _ = cicatrix.engine.Runtime.declare<StressModelNode>(mut rt)?
+    let _ = cicatrix.engine.Runtime.input(mut rt, cicatrix.core.Spec { name: "model_input", version: 1u32, kind: .Input, durability: .High })?
+    let _ = cicatrix.engine.Runtime.input(mut rt, cicatrix.core.Spec { name: "model_spec", version: 1u32, kind: .Input, durability: .High })?
+    model_install(mut rt, dag)?
+}
+
+/// Closes a runtime while discarding any failure (used on error and defer paths).
+pub fn stress_close_rt(move rt: cicatrix.engine.Runtime) needs { std.sys.Fs } {
+    let res: Result<u64, cicatrix.core.Error> = try {
+        Result.Ok(cicatrix.engine.Runtime.close(move rt)?)
+    } catch {
+        e => Result.Err(e)
+    }
+    let _ = res
+}
+
+/// One seed-derived input edit value.
+pub fn stress_value(seed: u64, step: u64) -> u64 {
+    let rng: std.rand.Rng = std.rand.seeded(seed ^ 0x5a5a_0000_0000_0000u64 ^ step)
+    rng.below(1_000_000_000u64)
+}
+
+/// Reads every node of `dag` from a shared snapshot. Derives the expected values with the naive
+/// oracle from the inputs read at that same snapshot, so the check is valid at any revision.
+pub fn stress_read_shared(ss: cicatrix.engine.SharedSnapshot, dag: ModelDag) -> u64 {
+    let inputs: Vec<u64> = Vec.filled<u64>(dag.nodes.len(), 0u64)
+    for i in 0..dag.nodes.len() {
+        let spec: ModelNodeSpec = dag.nodes[i].clone()
+        if spec.is_input {
+            let res: Result<cicatrix.core.Value, cicatrix.core.Error> = try {
+                Result.Ok(cicatrix.engine.SharedSnapshot.get_by(ss, model_input_id(), cicatrix.core.Key.from_u64(i))?)
+            } catch {
+                e => Result.Err(e)
+            }
+            match res {
+                .Ok(v) => match cicatrix.core.Value.as_u64(v) {
+                    .Some(n) => inputs[i] = n,
+                    .None => return STRESS_BAD,
+                },
+                .Err(cicatrix.core.Error.Cancelled) => return STRESS_CANCELLED,
+                .Err(_) => return STRESS_BAD,
+            }
+        }
+    }
+    let want: Vec<u64> = model_oracle(dag, inputs)
+    for i in 0..dag.nodes.len() {
+        let spec: ModelNodeSpec = dag.nodes[i].clone()
+        let res: Result<cicatrix.core.Value, cicatrix.core.Error> = try {
+            if spec.is_input {
+                Result.Ok(cicatrix.engine.SharedSnapshot.get_by(ss, model_input_id(), cicatrix.core.Key.from_u64(i))?)
+            } else {
+                Result.Ok(cicatrix.engine.SharedSnapshot.get<StressModelNode>(ss, cicatrix.core.Key.from_u64(i))?)
+            }
+        } catch {
+            e => Result.Err(e)
+        }
+        match res {
+            .Ok(v) => match cicatrix.core.Value.as_u64(v) {
+                .Some(n) => {
+                    if n != want[i] { return STRESS_BAD }
+                },
+                .None => return STRESS_BAD,
+            },
+            .Err(cicatrix.core.Error.Cancelled) => return STRESS_CANCELLED,
+            .Err(cicatrix.core.Error.MissingInput { .. }) => return STRESS_BAD,
+            .Err(cicatrix.core.Error.UnknownQuery { .. }) => return STRESS_BAD,
+            .Err(cicatrix.core.Error.BadValue { .. }) => return STRESS_BAD,
+            .Err(cicatrix.core.Error.Cycle { .. }) => return STRESS_BAD,
+            .Err(_) => return STRESS_BAD,
+        }
+    }
+    STRESS_OK
+}
+
+/// The same oracle check against a non-shared snapshot.
+pub fn stress_read_snap(snap: cicatrix.engine.Snapshot, dag: ModelDag) -> u64 {
+    let inputs: Vec<u64> = Vec.filled<u64>(dag.nodes.len(), 0u64)
+    for i in 0..dag.nodes.len() {
+        let spec: ModelNodeSpec = dag.nodes[i].clone()
+        if spec.is_input {
+            let res: Result<cicatrix.core.Value, cicatrix.core.Error> = try {
+                Result.Ok(cicatrix.engine.Snapshot.get_by(snap, model_input_id(), cicatrix.core.Key.from_u64(i))?)
+            } catch {
+                e => Result.Err(e)
+            }
+            match res {
+                .Ok(v) => match cicatrix.core.Value.as_u64(v) {
+                    .Some(n) => inputs[i] = n,
+                    .None => return STRESS_BAD,
+                },
+                .Err(cicatrix.core.Error.Cancelled) => return STRESS_CANCELLED,
+                .Err(_) => return STRESS_BAD,
+            }
+        }
+    }
+    let want: Vec<u64> = model_oracle(dag, inputs)
+    for i in 0..dag.nodes.len() {
+        let spec: ModelNodeSpec = dag.nodes[i].clone()
+        let qid: cicatrix.core.QueryId = if spec.is_input { model_input_id() } else { model_node_id() }
+        let res: Result<cicatrix.core.Value, cicatrix.core.Error> = try {
+            Result.Ok(cicatrix.engine.Snapshot.get_by(snap, qid, cicatrix.core.Key.from_u64(i))?)
+        } catch {
+            e => Result.Err(e)
+        }
+        match res {
+            .Ok(v) => match cicatrix.core.Value.as_u64(v) {
+                .Some(n) => {
+                    if n != want[i] { return STRESS_BAD }
+                },
+                .None => return STRESS_BAD,
+            },
+            .Err(cicatrix.core.Error.Cancelled) => return STRESS_CANCELLED,
+            .Err(_) => return STRESS_BAD,
+        }
+    }
+    STRESS_OK
+}
+
+/// One local mixed action for a stress fiber: set an input, flush under the eviction cap,
+/// cancel-and-revive, or take a snapshot and check it after a later set and eviction.
+priv fn stress_local_action(
+    mut rt: cicatrix.engine.Runtime,
+    dag: ModelDag,
+    mut rng: std.rand.Rng,
+    mut counts: StressCounts,
+) -> StressCounts needs { std.sys.Fs } fails { cicatrix.core.Error } {
+    let a: u64 = rng.below(100u64)
+    if a < 35u64 {
+        let pick: u64 = rng.below(dag.inputs.len())
+        let id: u64 = dag.inputs[pick]
+        let v: u64 = rng.below(1_000_000_000u64)
+        let _ = cicatrix.engine.Runtime.set(mut rt, model_input_id(), cicatrix.core.Key.from_u64(id), cicatrix.core.Value.from_u64(v))?
+        counts.sets = counts.sets + 1u64
+    } else if a < 60u64 {
+        let _ = cicatrix.engine.Runtime.flush(mut rt)?
+        counts.flushes = counts.flushes + 1u64
+    } else if a < 65u64 {
+        cicatrix.engine.Runtime.cancel(rt)
+        let pick: u64 = rng.below(dag.inputs.len())
+        let id: u64 = dag.inputs[pick]
+        let v: u64 = 1_000_000_001u64 + rng.below(1_000_000_000u64)
+        let _ = cicatrix.engine.Runtime.set(mut rt, model_input_id(), cicatrix.core.Key.from_u64(id), cicatrix.core.Value.from_u64(v))?
+        counts.sets = counts.sets + 1u64
+    } else {
+        let snap: cicatrix.engine.Snapshot = cicatrix.engine.Runtime.snapshot(rt)?
+        defer cicatrix.engine.Snapshot.close(move snap)
+        let pick: u64 = rng.below(dag.inputs.len())
+        let id: u64 = dag.inputs[pick]
+        let v: u64 = 2_000_000_001u64 + rng.below(1_000_000_000u64)
+        let _ = cicatrix.engine.Runtime.set(mut rt, model_input_id(), cicatrix.core.Key.from_u64(id), cicatrix.core.Value.from_u64(v))?
+        counts.sets = counts.sets + 1u64
+        let _ = cicatrix.engine.Runtime.flush(mut rt)?
+        counts.flushes = counts.flushes + 1u64
+        let st: u64 = stress_read_snap(snap, dag)
+        counts.reads = counts.reads + 1u64
+        if st == STRESS_OK {
+            counts.ok = counts.ok + 1u64
+        } else if st == STRESS_CANCELLED {
+            counts.cancelled = counts.cancelled + 1u64
+        } else {
+            counts.bad = counts.bad + 1u64
+        }
+    }
+    counts
+}
+
+priv fn stress_fiber_body(
+    run_dir: str,
+    dag: ModelDag,
+    seed: u64,
+    slot: u64,
+    steps: u64,
+) -> StressCounts needs { std.sys.Fs } fails { cicatrix.core.Error } {
+    let rng: std.rand.Rng = std.rand.seeded(seed ^ ((slot + 1u64) * 0x9e37_79b9u64) ^ 0x1234_5678u64)
+    let counts: StressCounts = StressCounts { reads: 0u64, ok: 0u64, cancelled: 0u64, bad: 0u64, sets: 0u64, flushes: 0u64 }
+    let fdir: str = if run_dir.len() > 0u64 { std.path.join(run_dir, "f${slot}") } else { "" }
+    let rt1: cicatrix.engine.Runtime = cicatrix.engine.Runtime.new(cicatrix.engine.Options { dir: fdir.clone(), max_entries: dag.nodes.len() })?
+    defer stress_close_rt(move rt1)
+    stress_configure(mut rt1, dag)?
+    let _ = model_seed_inputs(mut rt1, dag, seed ^ slot)?
+    let half: u64 = steps / 2u64
+    if fdir.len() > 0u64 && steps >= 2u64 {
+        for _i in 0..half {
+            counts = stress_local_action(mut rt1, dag, mut rng, mut counts)?
+        }
+        let _ = cicatrix.engine.Runtime.flush(mut rt1)?
+        let rt2: cicatrix.engine.Runtime = cicatrix.engine.Runtime.new(cicatrix.engine.Options { dir: fdir.clone(), max_entries: dag.nodes.len() })?
+        defer stress_close_rt(move rt2)
+        if cicatrix.engine.Runtime.len(rt2) == 0u64 {
+            counts.bad = counts.bad + 1u64
+        }
+        let _ = cicatrix.engine.Runtime.declare<StressModelNode>(mut rt2)?
+        let _ = cicatrix.engine.Runtime.input(mut rt2, cicatrix.core.Spec { name: "model_input", version: 1u32, kind: .Input, durability: .High })?
+        let _ = cicatrix.engine.Runtime.input(mut rt2, cicatrix.core.Spec { name: "model_spec", version: 1u32, kind: .Input, durability: .High })?
+        for _i in half..steps {
+            counts = stress_local_action(mut rt2, dag, mut rng, mut counts)?
+        }
+    } else {
+        for _i in 0..steps {
+            counts = stress_local_action(mut rt1, dag, mut rng, mut counts)?
+        }
+    }
+    counts
+}
+
+/// One stress fiber: owns its runtime over the shared seeded DAG and mixes sets, snapshots,
+/// cancel, eviction caps and (when `run_dir` is non-empty) a restore.
+pub fn stress_fiber(run_dir: str, dag: ModelDag, seed: u64, slot: u64, steps: u64) -> StressCounts needs { std.sys.Fs } {
+    let res: Result<StressCounts, cicatrix.core.Error> = try {
+        Result.Ok(stress_fiber_body(run_dir, dag, seed, slot, steps)?)
+    } catch {
+        e => Result.Err(e)
+    }
+    match res {
+        .Ok(c) => c,
+        .Err(_) => StressCounts { reads: 0u64, ok: 0u64, cancelled: 0u64, bad: 1u64, sets: 0u64, flushes: 0u64 },
+    }
+}
+
+/// Runs 20 fibers over one shared seeded DAG; each fiber owns its runtime and mixes Runtime.set,
+/// snapshots, Runtime.cancel, eviction caps and (when `run_dir` is non-empty) restores.
+pub fn stress_run20(run_dir: str, dag: ModelDag, seed: u64, steps: u64) -> StressCounts needs { std.sys.Fs, std.tasks.Tasks } {
+    scope {
+        let f0 = fork { stress_fiber(run_dir.clone(), dag, seed, 0u64, steps) }
+        let f1 = fork { stress_fiber(run_dir.clone(), dag, seed, 1u64, steps) }
+        let f2 = fork { stress_fiber(run_dir.clone(), dag, seed, 2u64, steps) }
+        let f3 = fork { stress_fiber(run_dir.clone(), dag, seed, 3u64, steps) }
+        let f4 = fork { stress_fiber(run_dir.clone(), dag, seed, 4u64, steps) }
+        let f5 = fork { stress_fiber(run_dir.clone(), dag, seed, 5u64, steps) }
+        let f6 = fork { stress_fiber(run_dir.clone(), dag, seed, 6u64, steps) }
+        let f7 = fork { stress_fiber(run_dir.clone(), dag, seed, 7u64, steps) }
+        let f8 = fork { stress_fiber(run_dir.clone(), dag, seed, 8u64, steps) }
+        let f9 = fork { stress_fiber(run_dir.clone(), dag, seed, 9u64, steps) }
+        let f10 = fork { stress_fiber(run_dir.clone(), dag, seed, 10u64, steps) }
+        let f11 = fork { stress_fiber(run_dir.clone(), dag, seed, 11u64, steps) }
+        let f12 = fork { stress_fiber(run_dir.clone(), dag, seed, 12u64, steps) }
+        let f13 = fork { stress_fiber(run_dir.clone(), dag, seed, 13u64, steps) }
+        let f14 = fork { stress_fiber(run_dir.clone(), dag, seed, 14u64, steps) }
+        let f15 = fork { stress_fiber(run_dir.clone(), dag, seed, 15u64, steps) }
+        let f16 = fork { stress_fiber(run_dir.clone(), dag, seed, 16u64, steps) }
+        let f17 = fork { stress_fiber(run_dir.clone(), dag, seed, 17u64, steps) }
+        let f18 = fork { stress_fiber(run_dir.clone(), dag, seed, 18u64, steps) }
+        let f19 = fork { stress_fiber(run_dir.clone(), dag, seed, 19u64, steps) }
+        let c0 = std.tasks.Task.join_ok(move f0)
+        let c1 = std.tasks.Task.join_ok(move f1)
+        let c2 = std.tasks.Task.join_ok(move f2)
+        let c3 = std.tasks.Task.join_ok(move f3)
+        let c4 = std.tasks.Task.join_ok(move f4)
+        let c5 = std.tasks.Task.join_ok(move f5)
+        let c6 = std.tasks.Task.join_ok(move f6)
+        let c7 = std.tasks.Task.join_ok(move f7)
+        let c8 = std.tasks.Task.join_ok(move f8)
+        let c9 = std.tasks.Task.join_ok(move f9)
+        let c10 = std.tasks.Task.join_ok(move f10)
+        let c11 = std.tasks.Task.join_ok(move f11)
+        let c12 = std.tasks.Task.join_ok(move f12)
+        let c13 = std.tasks.Task.join_ok(move f13)
+        let c14 = std.tasks.Task.join_ok(move f14)
+        let c15 = std.tasks.Task.join_ok(move f15)
+        let c16 = std.tasks.Task.join_ok(move f16)
+        let c17 = std.tasks.Task.join_ok(move f17)
+        let c18 = std.tasks.Task.join_ok(move f18)
+        let c19 = std.tasks.Task.join_ok(move f19)
+        let t: StressCounts = stress_add(c0, c1)
+        let t: StressCounts = stress_add(t, c2)
+        let t: StressCounts = stress_add(t, c3)
+        let t: StressCounts = stress_add(t, c4)
+        let t: StressCounts = stress_add(t, c5)
+        let t: StressCounts = stress_add(t, c6)
+        let t: StressCounts = stress_add(t, c7)
+        let t: StressCounts = stress_add(t, c8)
+        let t: StressCounts = stress_add(t, c9)
+        let t: StressCounts = stress_add(t, c10)
+        let t: StressCounts = stress_add(t, c11)
+        let t: StressCounts = stress_add(t, c12)
+        let t: StressCounts = stress_add(t, c13)
+        let t: StressCounts = stress_add(t, c14)
+        let t: StressCounts = stress_add(t, c15)
+        let t: StressCounts = stress_add(t, c16)
+        let t: StressCounts = stress_add(t, c17)
+        let t: StressCounts = stress_add(t, c18)
+        stress_add(t, c19)
+    }
+}
+
+/// A generated cyclic graph: every node is derived, the first `cycle_len` nodes form one ring
+/// (node `cycle_len - 1` points back to node 0), and the rest point into random nodes.
+pub struct StressCycleCase {
+    pub dag: ModelDag
+    pub cycle_len: u64
+}
+
+pub fn stress_cycle_case(seed: u64) -> StressCycleCase {
+    let rng: std.rand.Rng = std.rand.seeded(seed ^ 0x51c1_e1e1_0000_0000u64)
+    let n: u64 = 3u64 + rng.below(14u64)
+    let len: u64 = 1u64 + rng.below(n)
+    let nodes: Vec<ModelNodeSpec> = Vec.with_capacity<ModelNodeSpec>(n)
+    for i in 0..n {
+        let child: u64 = if i + 1u64 < len {
+            i + 1u64
+        } else if i + 1u64 == len {
+            0u64
+        } else {
+            rng.below(n)
+        }
+        nodes.push(ModelNodeSpec { is_input: false, op: MODEL_OP_SUM, degree: 1u8, child1: child, child2: 0u64 })
+    }
+    StressCycleCase {
+        dag: ModelDag { nodes: nodes, inputs: Vec.new<u64>() },
+        cycle_len: len,
+    }
+}
+
+/// A cyclic graph with an exact cycle length `len` chosen by the caller.
+pub fn stress_cycle_of_len(seed: u64, len: u64) -> ModelDag {
+    let rng: std.rand.Rng = std.rand.seeded(seed ^ 0xc1c1_0000_0000_0000u64)
+    let n: u64 = len + 2u64 + rng.below(5u64)
+    let nodes: Vec<ModelNodeSpec> = Vec.with_capacity<ModelNodeSpec>(n)
+    for i in 0..n {
+        let child: u64 = if i + 1u64 < len {
+            i + 1u64
+        } else if i + 1u64 == len {
+            0u64
+        } else {
+            rng.below(n)
+        }
+        nodes.push(ModelNodeSpec { is_input: false, op: MODEL_OP_SUM, degree: 1u8, child1: child, child2: 0u64 })
+    }
+    ModelDag { nodes: nodes, inputs: Vec.new<u64>() }
+}
+
+/// Builds the cyclic runtime for one case: declares the derived query, installs every descriptor.
+pub fn stress_cycle_runtime(dag: ModelDag) -> cicatrix.engine.Runtime needs { std.sys.Fs } fails { cicatrix.core.Error } {
+    let rt: cicatrix.engine.Runtime = cicatrix.engine.Runtime.new(cicatrix.engine.Options {})?
+    let res: Result<(), cicatrix.core.Error> = try {
+        let _ = cicatrix.engine.Runtime.declare<StressModelNode>(mut rt)?
+        let _ = cicatrix.engine.Runtime.input(mut rt, cicatrix.core.Spec { name: "model_spec", version: 1u32, kind: .Input, durability: .High })?
+        let _ = cicatrix.engine.Runtime.input(mut rt, cicatrix.core.Spec { name: "model_input", version: 1u32, kind: .Input, durability: .High })?
+        model_install(mut rt, dag)?
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e)
+    }
+    match res {
+        .Ok(_) => rt,
+        .Err(e) => {
+            stress_close_rt(move rt)
+            fail e
+        },
+    }
+}
+
+/// Queries node 0 of a cyclic runtime through a shared snapshot; returns the cycle path length,
+/// or 0 when the engine returns anything else.
+pub fn stress_cycle_probe(ss: cicatrix.engine.SharedSnapshot) -> u64 {
+    let res: Result<cicatrix.core.Value, cicatrix.core.Error> = try {
+        Result.Ok(cicatrix.engine.SharedSnapshot.get<StressModelNode>(ss, cicatrix.core.Key.from_u64(0u64))?)
+    } catch {
+        e => Result.Err(e)
+    }
+    match res {
+        .Err(cicatrix.core.Error.Cycle { path }) => path.len(),
+        _ => 0u64,
+    }
+}
+
+priv fn stress_edit_snapshot(mut rt: cicatrix.engine.Runtime, dag: ModelDag, seed: u64, step: u64) -> cicatrix.engine.Snapshot needs { std.sys.Fs } fails { cicatrix.core.Error } {
+    let rng: std.rand.Rng = std.rand.seeded(seed ^ 0x11fe_0000_0000_0000u64 ^ step)
+    let pick: u64 = rng.below(dag.inputs.len())
+    let id: u64 = dag.inputs[pick]
+    let nv: u64 = rng.below(1_000_000_000u64)
+    let _ = cicatrix.engine.Runtime.set(mut rt, model_input_id(), cicatrix.core.Key.from_u64(id), cicatrix.core.Value.from_u64(nv))?
+    let _ = cicatrix.engine.Runtime.flush(mut rt)?
+    cicatrix.engine.Runtime.snapshot(rt)?
+}
+
+/// Deterministic snapshot-lifetime check: snapshots are taken before later sets and evictions,
+/// then re-read and compared against the oracle for the inputs each snapshot itself sees.
+pub fn stress_lifetimes(seed: u64, nodes: u64) -> u64 needs { std.sys.Fs } fails { cicatrix.core.Error } {
+    let dag: ModelDag = model_generate(seed, nodes)
+    let rt: cicatrix.engine.Runtime = cicatrix.engine.Runtime.new(cicatrix.engine.Options { max_entries: nodes })?
+    defer stress_close_rt(move rt)
+    stress_configure(mut rt, dag)?
+    let _ = model_seed_inputs(mut rt, dag, seed)?
+    let s0: cicatrix.engine.Snapshot = cicatrix.engine.Runtime.snapshot(rt)?
+    defer cicatrix.engine.Snapshot.close(move s0)
+    let s1: cicatrix.engine.Snapshot = stress_edit_snapshot(mut rt, dag, seed, 1u64)?
+    defer cicatrix.engine.Snapshot.close(move s1)
+    let s2: cicatrix.engine.Snapshot = stress_edit_snapshot(mut rt, dag, seed, 2u64)?
+    defer cicatrix.engine.Snapshot.close(move s2)
+    let s3: cicatrix.engine.Snapshot = stress_edit_snapshot(mut rt, dag, seed, 3u64)?
+    defer cicatrix.engine.Snapshot.close(move s3)
+    let s4: cicatrix.engine.Snapshot = stress_edit_snapshot(mut rt, dag, seed, 4u64)?
+    defer cicatrix.engine.Snapshot.close(move s4)
+    let s5: cicatrix.engine.Snapshot = stress_edit_snapshot(mut rt, dag, seed, 5u64)?
+    defer cicatrix.engine.Snapshot.close(move s5)
+    let s6: cicatrix.engine.Snapshot = stress_edit_snapshot(mut rt, dag, seed, 6u64)?
+    defer cicatrix.engine.Snapshot.close(move s6)
+    let st0: u64 = stress_read_snap(s0, dag)
+    let st1: u64 = stress_read_snap(s1, dag)
+    let st2: u64 = stress_read_snap(s2, dag)
+    let st3: u64 = stress_read_snap(s3, dag)
+    let st4: u64 = stress_read_snap(s4, dag)
+    let st5: u64 = stress_read_snap(s5, dag)
+    let st6: u64 = stress_read_snap(s6, dag)
+    let ok: bool = st0 == STRESS_OK && st1 == STRESS_OK && st2 == STRESS_OK && st3 == STRESS_OK && st4 == STRESS_OK && st5 == STRESS_OK && st6 == STRESS_OK
+    if !ok {
+        fail .BadValue { query: model_node_id(), why: "a pinned snapshot no longer matches the oracle" }
+    }
+    7u64
+}
+
+/// Random eviction pressure: sets, flushes and oracle reads under a cap equal to the host entries.
+pub fn stress_eviction_rounds(seed: u64, nodes: u64, rounds: u64) -> u64 needs { std.sys.Fs } fails { cicatrix.core.Error } {
+    let dag: ModelDag = model_generate(seed, nodes)
+    let rt: cicatrix.engine.Runtime = cicatrix.engine.Runtime.new(cicatrix.engine.Options { max_entries: nodes })?
+    defer stress_close_rt(move rt)
+    stress_configure(mut rt, dag)?
+    let _ = model_seed_inputs(mut rt, dag, seed)?
+    let rng: std.rand.Rng = std.rand.seeded(seed ^ 0xeb1c_0000_0000_0000u64)
+    let checked: u64 = 0u64
+    for _r in 0..rounds {
+        let pick: u64 = rng.below(dag.inputs.len())
+        let id: u64 = dag.inputs[pick]
+        let nv: u64 = rng.below(1_000_000_000u64)
+        let _ = cicatrix.engine.Runtime.set(mut rt, model_input_id(), cicatrix.core.Key.from_u64(id), cicatrix.core.Value.from_u64(nv))?
+        let _evicted: u64 = cicatrix.engine.Runtime.flush(mut rt)?
+        let snap: cicatrix.engine.Snapshot = cicatrix.engine.Runtime.snapshot(rt)?
+        let st: u64 = stress_read_snap(snap, dag)
+        cicatrix.engine.Snapshot.close(move snap)
+        if st != STRESS_OK {
+            fail .BadValue { query: model_node_id(), why: "eviction pressure changed an answer" }
+        }
+        checked = checked + 1u64
+    }
+    checked
+}
