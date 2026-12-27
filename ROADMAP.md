@@ -32,6 +32,8 @@ rows:
   - id: R18 status: done  gate: G18 deps: [R17]                   est_agent_days: 2    lane: perf2
   - id: R19 status: done  gate: G19 deps: [R17]                   est_agent_days: 2    lane: stress
   - id: R20 status: done  gate: G20 deps: [R18]                   est_agent_days: 1.5  lane: restore
+  - id: R21 status: todo  gate: G21 deps: [R20]                   est_agent_days: 1.5  lane: cancel
+  - id: R22 status: todo  gate: G22 deps: [R20]                   est_agent_days: 1.5  lane: lock
 ```
 
 Status vocabulary: `todo` → `active` → `gated` (gate green, waiting on review) → `done`; `blocked: <reason>`
@@ -83,6 +85,8 @@ flowchart LR
 | `perf2` | `engine/`, `memo/`, `bench/`, `slo.toml`, `gates/g18.blood`, `evidence/G18.md`, `docs/decisions/` | everything | `disk/`, `obs/` |
 | `stress` | `gates/g19.blood`, `gates/stress.blood`, `evidence/G19.md` | everything | lane packages |
 | `restore` | `disk/`, `engine/` (restore path only), `README.md` measured rows, `gates/g20.blood`, `evidence/G20.md` | §9, §12 | other gates |
+| `cancel` | `engine/`, `gates/g21.blood`, `evidence/G21.md` | §7, §5.4 | `disk/` |
+| `lock` | `disk/`, `gates/g22.blood`, `evidence/G22.md` | §9, §5.5 | `engine/` |
 
 Cross-lane contract changes go through `docs/decisions/ADR-NNN-*.md` **first**, then one commit touching the
 contract (the skeleton files above), then the lane that consumes it. A row that finds a missing upstream
@@ -401,6 +405,35 @@ the store invariants:
 Gate G20: `blood test -k 'gate G20' --release` asserts B6 restore ≤ 150 ms, `Runtime.new` on a store
 without an index still restores, and a corrupted index falls back safely. If the target is missed, record
 the measured number and leave R18/R20 blocked instead of touching `slo.toml`.
+
+### R21 — per-call cancellation token · lane `cancel` · gate G21
+
+ARCHITECTURE §14 deferred item: cancellation today is snapshot-level only. Add an ADDITIVE per-call
+cancellation handle (e.g. `cicatrix.engine.Token` created by `Runtime.token()`, or a `std.tasks.CancelToken`
+bridge) so a host can abort one query call and everything it triggers:
+
+- a call given a cancelled token returns `Error.Cancelled` at the next checkpoint and writes no memo entry;
+- a token cancelled mid-execution stops nested `Db.get` chains the same way;
+- the frozen signatures of §5.4 do not change (new functions only);
+- `gates/g21.blood`: cancel before the call, cancel from another fiber mid-chain, reuse after cancel,
+  snapshot-level `Runtime.cancel` still works.
+
+### R22 — cross-process store lock · lane `lock` · gate G22
+
+ARCHITECTURE §14 deferred item: two runtimes opening the same store directory today can corrupt the
+index. Add a lock file (`<dir>/lock`, atomic create, owner epoch recorded) taken by `Store.open`, released
+on close, with stale-lock recovery (a lock whose epoch is older than the manifest epoch can be stolen):
+
+- a second `Store.open` on a locked store fails with a named `cicatrix.core.Error` (an existing variant
+  such as `Io`/`Full` is fine, a new variant is additive);
+- `blood close`/drop releases the lock; a crashed owner leaves a stale lock that a later open reclaims;
+- the CLI's read-only commands (`inspect`, `list`, `verify`, `dot`, `explain`) still work while a runtime
+  holds the lock;
+- `gates/g22.blood` covers lock, contention, stale reclaim, release, and the CLI read path.
+
+### R23 — deferred-list sync · lane `skeleton`
+
+ARCHITECTURE §14 and the README "Known limits" drop what R20–R22 shipped.
 
 ---
 
