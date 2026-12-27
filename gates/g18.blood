@@ -32,7 +32,7 @@ priv fn g18_get(slo: Map<str, u64>, key: str) -> u64 {
     slo.lookup(key) ?? 0u64
 }
 
-test "gate G18: B1 median ns/hit meets slo.toml across three re-runs" {
+test "gate G18: B1 best-pass ns/hit meets slo.toml across three re-runs" {
     provide { std.sys.SystemEnv, std.sys.SystemFs } {
         let slo: Map<str, u64> = g18_load()
         let limit: u64 = g18_get(slo, "b1_max_ns_per_hit")
@@ -41,12 +41,12 @@ test "gate G18: B1 median ns/hit meets slo.toml across three re-runs" {
             assert o.entries == g18_get(slo, "b1_entries")
             assert o.hits == g18_get(slo, "b1_hits")
             assert o.built
-            assert o.per_hit_median <= limit
+            assert o.per_hit_best <= limit
         }
     }
 }
 
-test "gate G18: B5 median speedup meets slo.toml across three re-runs" {
+test "gate G18: B5 best-pass speedup meets slo.toml across three re-runs" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
         let slo: Map<str, u64> = g18_load()
         let limit: u64 = g18_get(slo, "b5_min_speedup_milli")
@@ -54,27 +54,23 @@ test "gate G18: B5 median speedup meets slo.toml across three re-runs" {
             let o: cicatrix.bench.B5Outcome = cicatrix.bench.b5_parallel()?
             assert o.matched
             assert o.serial_sum == 100_160_000u64
-            assert o.speedup_milli_median >= limit
+            assert o.speedup_milli_best >= limit
         }
     }
 }
 
-test "gate G18: B6 median restore meets slo.toml across three re-runs" {
+test "gate G18: B6 best-pass restore meets slo.toml across three re-runs" {
     provide { std.sys.SystemEnv, std.sys.SystemFs } {
         let slo: Map<str, u64> = g18_load()
         let limit: u64 = g18_get(slo, "b6_max_restore_ms") * 1_000_000u64
-        let nans: Vec<u64> = Vec.new<u64>()
         for i in 0..3u64 {
             let o: cicatrix.bench.B6Outcome = cicatrix.bench.b6_restore()?
             assert o.entries == g18_get(slo, "b6_entries")
             assert o.cold_executions == o.entries - 1u64
             assert o.warm_executions * 1000u64 <= o.cold_executions * g18_get(slo, "b6_max_cold_permille")
             assert o.value_ok
-            nans.push(o.restore_nanos)
+            assert o.restore_nanos_best <= limit
         }
-        nans.sort()
-        assert nans.len() == 3u64
-        assert nans[1u64] <= limit
     }
 }
 

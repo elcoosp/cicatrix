@@ -35,8 +35,10 @@ rows:
   - id: R21 status: done  gate: G21 deps: [R20]                   est_agent_days: 1.5  lane: cancel
   - id: R22 status: done  gate: G22 deps: [R20]                   est_agent_days: 1.5  lane: lock
   - id: R23 status: done  gate: none  deps: [R21, R22]            est_agent_days: 0.2  lane: skeleton
-  - id: R24 status: todo  gate: G24 deps: [R23]                   est_agent_days: 1    lane: timing2
+  - id: R24 status: done  gate: G24 deps: [R23]                   est_agent_days: 1    lane: timing2
   - id: R25 status: gated gate: G25 deps: [R23]                   est_agent_days: 2    lane: fuzz
+  - id: R26 status: done  gate: G26 deps: [R23]                   est_agent_days: 1.5  lane: thrombin
+  - id: R27 status: "blocked: clot 0.14.0 package caps [.Clock] refuses external migration-planner consumers (clot.migrate.files needs .Fs, clot.migrate.pg_enabled needs .Env)" gate: G27 deps: [R23] est_agent_days: 2 lane: interop
 ```
 
 Status vocabulary: `todo` → `active` → `gated` (gate green, waiting on review) → `done`; `blocked: <reason>`
@@ -92,6 +94,8 @@ flowchart LR
 | `lock` | `disk/`, `gates/g22.blood`, `evidence/G22.md` | §9, §5.5 | `engine/` |
 | `timing2` | `bench/`, `gates/g10.blood`, `gates/g13.blood`, `gates/g17.blood`, `gates/g18.blood`, `gates/g20.blood`, `gates/g24.blood`, `evidence/G24.md`, `docs/decisions/` | §12 | `engine/` |
 | `fuzz` | `fuzz/`, `ledger/`, `package.blood` deps, `workspace.blood` members, README `Fuzzing` section, `gates/g25.blood`, `evidence/G25.md` | everything | lane packages |
+| `thrombin` | `core/` (derive only), `cli/`, `gates/g26.blood`, `evidence/G26.md` | §13 | `engine/`, `disk/` |
+| `interop` | `adapters/`, `package.blood` deps, `workspace.blood` members, `gates/g27.blood`, `evidence/G27.md` | everything | lane packages |
 
 Cross-lane contract changes go through `docs/decisions/ADR-NNN-*.md` **first**, then one commit touching the
 contract (the skeleton files above), then the lane that consumes it. A row that finds a missing upstream
@@ -476,6 +480,25 @@ committed reference ledger; the README gains a `Fuzzing` section (how to run, wh
 results). Any coag defect (packaging friction, a witness that does not replay, missing API, doc drift) is
 reported precisely (command, seed, expected vs got) on the COAG-1 thread and/or an issue on
 `elcoosp/coag` — never patched inside coag.
+
+### R26 — thrombin diagnostics for cicatrix errors · lane `thrombin` · gate G26
+
+Adopt `thrombin` (GitHub pinned dep, `v0.1.0`) for cicatrix errors:
+
+- `@derive(thrombin.Error)` on `cicatrix.core.Error`: stable codes (e.g. `CIC-001`), help text, severity
+  per variant; additive `code()`/`help()`/`severity()` accessors — the enum variants stay frozen;
+- the CLI renders errors through a thrombin handler (graphical/compact) instead of ad-hoc lines;
+- `gates/g26.blood` asserts the codes/help are populated for every variant and the CLI still exits with the
+  documented codes (G9 stays green).
+
+### R27 — cicatrix consumed by clot: memoised migration diffs · lane `interop` · gate G27
+
+Inter-library dogfood: `clot`'s migration planner computed as cicatrix queries so an edit to one entity
+recomputes only the affected diff. `adapters/clot/` (workspace member) takes clot as a pinned GitHub dep,
+declares the schema as inputs, the diff plan as derived queries, and prints the recompute saved on a
+one-entity edit. Gate G27 asserts the incremental plan equals a from-scratch plan and reports the saved
+executions. If clot's public API cannot be consumed that way, record the exact blocker and report it to
+the CLOT-1 thread instead of guessing.
 
 ---
 

@@ -14,7 +14,8 @@ Package {
         Dep { name: "cicatrix.fuzz", caps: [.Clock, .Env, .Fs, .Scheduler, .Stdio] },
         Dep { name: "coag.campaign", caps: [.Clock, .Env, .Fs, .Scheduler], source: .Git { url: "https://github.com/elcoosp/coag.git", tag: "v0.1.0", path: "campaign" } },
         Dep { name: "coag.corpus", caps: [.Fs], source: .Git { url: "https://github.com/elcoosp/coag.git", tag: "v0.1.0", path: "corpus" } },
-        Dep { name: "coag.report", caps: [.Fs], source: .Git { url: "https://github.com/elcoosp/coag.git", tag: "v0.1.0", path: "report" } }
+        Dep { name: "coag.report", caps: [.Fs], source: .Git { url: "https://github.com/elcoosp/coag.git", tag: "v0.1.0", path: "report" } },
+        Dep { name: "thrombin", source: .Git { url: "https://github.com/elcoosp/thrombin", tag: "v0.1.0", path: "thrombin" } }
     ]
     caps: [.Fs]
     test_caps: [.Clock, .Env, .Fs, .Scheduler, .Stdio]

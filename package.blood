@@ -5,4 +5,5 @@ Package {
     version: "0.1.0"
     caps: [.Clock, .Env, .Fs, .Scheduler, .Stdio]
     test_caps: [.Clock, .Env, .Fs, .Scheduler, .Stdio]
+    deps: [Dep { name: "thrombin", source: .Git { url: "https://github.com/elcoosp/thrombin", tag: "v0.1.0", path: "thrombin" } }]
 }
