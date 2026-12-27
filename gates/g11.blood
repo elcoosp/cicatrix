@@ -1,0 +1,267 @@
+namespace cicatrix.gates
+
+priv fn g11_close_rt(move rt: cicatrix.engine.Runtime) needs { std.sys.Fs } {
+    let _ = try { cicatrix.engine.Runtime.close(move rt)? } catch { e => { let _ = e; 0u64 } }
+}
+
+priv fn g11_close_snap(move snap: cicatrix.engine.Snapshot) {
+    cicatrix.engine.Snapshot.close(move snap)
+}
+
+priv fn g11_events_since(rt: cicatrix.engine.Runtime, start: u64) -> Vec<cicatrix.obs.Event> {
+    let all: Vec<cicatrix.obs.Event> = cicatrix.engine.Runtime.events(rt)
+    let out: Vec<cicatrix.obs.Event> = Vec.new<cicatrix.obs.Event>()
+    let i: u64 = start
+    while i < all.len() {
+        out.push(all[i].clone())
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn g11_saw_execution(events: Vec<cicatrix.obs.Event>, name: str) -> bool {
+    let found: bool = false
+    for e in events {
+        match e {
+            .WillExecute { query, .. } => { if query.name == name { found = true } },
+            _ => {},
+        }
+    }
+    found
+}
+
+priv fn g11_saw_validation(events: Vec<cicatrix.obs.Event>, name: str) -> bool {
+    let found: bool = false
+    for e in events {
+        match e {
+            .DidValidate { query, valid, .. } => {
+                if query.name == name && valid { found = true }
+            },
+            _ => {},
+        }
+    }
+    found
+}
+
+priv fn g11_saw_cutoff(events: Vec<cicatrix.obs.Event>, name: str) -> bool {
+    let found: bool = false
+    for e in events {
+        match e {
+            .DidCutoff { query, .. } => { if query.name == name { found = true } },
+            _ => {},
+        }
+    }
+    found
+}
+
+priv fn g11_gather(rt: cicatrix.engine.Runtime, file: str) -> cicatrix.core.Value fails { cicatrix.core.Error } {
+    let snap: cicatrix.engine.Snapshot = cicatrix.engine.Runtime.snapshot(rt)?
+    defer g11_close_snap(move snap)
+    cicatrix.engine.Snapshot.get_by(snap, cicatrix.examples.query_id("diagnostics"), cicatrix.core.Key.from_str(file))?
+}
+
+priv fn g11_gather_all(rt: cicatrix.engine.Runtime) -> () fails { cicatrix.core.Error } {
+    let snap: cicatrix.engine.Snapshot = cicatrix.engine.Runtime.snapshot(rt)?
+    defer g11_close_snap(move snap)
+    let diag: cicatrix.core.QueryId = cicatrix.examples.query_id("diagnostics")
+    let files: Vec<str> = cicatrix.examples.file_names()
+    for f in files {
+        let _ = cicatrix.engine.Snapshot.get_by(snap, diag, cicatrix.core.Key.from_str(f))?
+    }
+    ()
+}
+
+priv fn g11_text(v: cicatrix.core.Value) -> str {
+    match cicatrix.core.Value.as_str(v) {
+        .Some(s) => s,
+        .None => "",
+    }
+}
+
+test "gate G11: cold run touches every derived query once per file" {
+    provide { std.sys.MemFs } {
+        let rt: cicatrix.engine.Runtime = cicatrix.engine.Runtime.new(cicatrix.engine.Options { event_capacity: 4096u64 })?
+        defer g11_close_rt(move rt)
+        cicatrix.examples.declare_pipeline(mut rt)?
+        cicatrix.examples.seed_inputs(mut rt)?
+        g11_gather_all(rt)?
+        let ev: Vec<cicatrix.obs.Event> = cicatrix.engine.Runtime.events(rt)
+        assert cicatrix.examples.count_executions(ev) == cicatrix.examples.COLD_EXECUTIONS
+        assert cicatrix.examples.count_executions_for(ev, "tokens") == cicatrix.examples.COLD_PER_QUERY
+        assert cicatrix.examples.count_executions_for(ev, "names") == cicatrix.examples.COLD_PER_QUERY
+        assert cicatrix.examples.count_executions_for(ev, "doc") == cicatrix.examples.COLD_PER_QUERY
+        assert cicatrix.examples.count_executions_for(ev, "types") == cicatrix.examples.COLD_PER_QUERY
+        assert cicatrix.examples.count_executions_for(ev, "diagnostics") == cicatrix.examples.COLD_PER_QUERY
+        assert cicatrix.examples.count_cutoffs(ev) == 0u64
+        assert cicatrix.examples.count_validations(ev) == 0u64
+    }
+}
+
+test "gate G11: a second snapshot is all hits and executes nothing" {
+    provide { std.sys.MemFs } {
+        let rt: cicatrix.engine.Runtime = cicatrix.engine.Runtime.new(cicatrix.engine.Options { event_capacity: 4096u64 })?
+        defer g11_close_rt(move rt)
+        cicatrix.examples.declare_pipeline(mut rt)?
+        cicatrix.examples.seed_inputs(mut rt)?
+        g11_gather_all(rt)?
+        let mark: u64 = cicatrix.engine.Runtime.events(rt).len()
+        g11_gather_all(rt)?
+        let tail: Vec<cicatrix.obs.Event> = g11_events_since(rt, mark)
+        assert cicatrix.examples.count_executions(tail) == 0u64
+        assert cicatrix.examples.count_validations(tail) == 0u64
+    }
+}
+
+test "gate G11: the comment edit cuts off at names with one execution and at most two" {
+    provide { std.sys.MemFs } {
+        let rt: cicatrix.engine.Runtime = cicatrix.engine.Runtime.new(cicatrix.engine.Options { event_capacity: 4096u64 })?
+        defer g11_close_rt(move rt)
+        cicatrix.examples.declare_pipeline(mut rt)?
+        cicatrix.examples.seed_inputs(mut rt)?
+        g11_gather_all(rt)?
+        let mark: u64 = cicatrix.engine.Runtime.events(rt).len()
+        let _ = cicatrix.engine.Runtime.set(mut rt, cicatrix.examples.query_id("source"), cicatrix.core.Key.from_str(cicatrix.examples.FILE_A), cicatrix.core.Value.from_str(cicatrix.examples.SOURCE_A_COMMENT))?
+        let _ = g11_gather(rt, cicatrix.examples.FILE_A)?
+        let tail: Vec<cicatrix.obs.Event> = g11_events_since(rt, mark)
+        assert cicatrix.examples.count_executions(tail) == cicatrix.examples.COMMENT_EXECUTIONS
+        assert cicatrix.examples.count_executions(tail) <= 2u64
+        assert cicatrix.examples.count_cutoffs(tail) == cicatrix.examples.COMMENT_CUTOFFS
+        assert cicatrix.examples.count_cutoffs(tail) >= 1u64
+        assert g11_saw_execution(tail, "tokens")
+        assert g11_saw_cutoff(tail, "tokens")
+        assert g11_saw_validation(tail, "names")
+        assert g11_saw_validation(tail, "doc")
+        assert g11_saw_validation(tail, "types")
+        assert g11_saw_validation(tail, "diagnostics")
+    }
+}
+
+test "gate G11: the comment edit keeps the diagnostics value unchanged" {
+    provide { std.sys.MemFs } {
+        let rt: cicatrix.engine.Runtime = cicatrix.engine.Runtime.new(cicatrix.engine.Options { event_capacity: 4096u64 })?
+        defer g11_close_rt(move rt)
+        cicatrix.examples.declare_pipeline(mut rt)?
+        cicatrix.examples.seed_inputs(mut rt)?
+        let before: str = g11_text(g11_gather(rt, cicatrix.examples.FILE_A)?)
+        let _ = cicatrix.engine.Runtime.set(mut rt, cicatrix.examples.query_id("source"), cicatrix.core.Key.from_str(cicatrix.examples.FILE_A), cicatrix.core.Value.from_str(cicatrix.examples.SOURCE_A_COMMENT))?
+        let after: str = g11_text(g11_gather(rt, cicatrix.examples.FILE_A)?)
+        assert before == after
+        assert before.contains("alpha")
+    }
+}
+
+test "gate G11: the token edit recomputes tokens, names, types, diagnostics and skips doc" {
+    provide { std.sys.MemFs } {
+        let rt: cicatrix.engine.Runtime = cicatrix.engine.Runtime.new(cicatrix.engine.Options { event_capacity: 4096u64 })?
+        defer g11_close_rt(move rt)
+        cicatrix.examples.declare_pipeline(mut rt)?
+        cicatrix.examples.seed_inputs(mut rt)?
+        g11_gather_all(rt)?
+        let mark: u64 = cicatrix.engine.Runtime.events(rt).len()
+        let _ = cicatrix.engine.Runtime.set(mut rt, cicatrix.examples.query_id("source"), cicatrix.core.Key.from_str(cicatrix.examples.FILE_A), cicatrix.core.Value.from_str(cicatrix.examples.SOURCE_A_TOKEN))?
+        let _ = g11_gather(rt, cicatrix.examples.FILE_A)?
+        let tail: Vec<cicatrix.obs.Event> = g11_events_since(rt, mark)
+        assert cicatrix.examples.count_executions(tail) == cicatrix.examples.TOKEN_EXECUTIONS
+        assert cicatrix.examples.count_executions_for(tail, "tokens") == 1u64
+        assert cicatrix.examples.count_executions_for(tail, "names") == 1u64
+        assert cicatrix.examples.count_executions_for(tail, "types") == 1u64
+        assert cicatrix.examples.count_executions_for(tail, "diagnostics") == 1u64
+        assert cicatrix.examples.count_executions_for(tail, "doc") == cicatrix.examples.TOKEN_DOC_EXECUTIONS
+        assert cicatrix.examples.count_executions_for(tail, "doc") == 0u64
+        assert cicatrix.examples.count_cutoffs(tail) == cicatrix.examples.TOKEN_CUTOFFS
+        assert cicatrix.examples.count_validations(tail) == cicatrix.examples.TOKEN_VALIDATIONS
+        assert g11_saw_validation(tail, "doc")
+    }
+}
+
+test "gate G11: the README claims match the measured event counts" {
+    provide { std.sys.MemFs } {
+        let r: cicatrix.examples.DemoReport = cicatrix.examples.run_demo()?
+        assert r.cold_executions == cicatrix.examples.COLD_EXECUTIONS
+        assert r.comment_executions == cicatrix.examples.COMMENT_EXECUTIONS
+        assert r.comment_cutoffs == cicatrix.examples.COMMENT_CUTOFFS
+        assert r.comment_validations == cicatrix.examples.COMMENT_VALIDATIONS
+        assert r.token_executions == cicatrix.examples.TOKEN_EXECUTIONS
+        assert r.token_doc_executions == cicatrix.examples.TOKEN_DOC_EXECUTIONS
+        assert r.token_validations == cicatrix.examples.TOKEN_VALIDATIONS
+    }
+}
+
+test "gate G11: the README file states the claimed numbers" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let text: str = std.sys.Fs.read_text("examples/README.md")?
+    assert text.contains("15 executions")
+    assert text.contains("1 execution")
+    assert text.contains("4 executions")
+        assert text.contains("no `doc` execution")
+    }
+}
+
+test "gate G11: the demo report is deterministic across two runs" {
+    provide { std.sys.MemFs } {
+        let a: cicatrix.examples.DemoReport = cicatrix.examples.run_demo()?
+        let b: cicatrix.examples.DemoReport = cicatrix.examples.run_demo()?
+        assert a == b
+    }
+}
+
+test "gate G11: compiler_demo returns the total observed executions" {
+    provide { std.sys.MemFs } {
+        let n: u64 = cicatrix.examples.compiler_demo()?
+        let m: u64 = cicatrix.examples.compiler_demo()?
+        assert n == m
+        assert n == cicatrix.examples.COLD_EXECUTIONS + cicatrix.examples.COMMENT_EXECUTIONS + cicatrix.examples.TOKEN_EXECUTIONS
+        assert n == 20u64
+    }
+}
+
+test "gate G11: editing one file does not execute the other files' queries" {
+    provide { std.sys.MemFs } {
+        let rt: cicatrix.engine.Runtime = cicatrix.engine.Runtime.new(cicatrix.engine.Options { event_capacity: 4096u64 })?
+        defer g11_close_rt(move rt)
+        cicatrix.examples.declare_pipeline(mut rt)?
+        cicatrix.examples.seed_inputs(mut rt)?
+        g11_gather_all(rt)?
+        let mark: u64 = cicatrix.engine.Runtime.events(rt).len()
+        let _ = cicatrix.engine.Runtime.set(mut rt, cicatrix.examples.query_id("source"), cicatrix.core.Key.from_str(cicatrix.examples.FILE_A), cicatrix.core.Value.from_str(cicatrix.examples.SOURCE_A_TOKEN))?
+        let _ = g11_gather(rt, cicatrix.examples.FILE_B)?
+        let tail: Vec<cicatrix.obs.Event> = g11_events_since(rt, mark)
+        assert cicatrix.examples.count_executions(tail) == 0u64
+        assert cicatrix.examples.count_validations(tail) == 5u64
+    }
+}
+
+test "gate G11: a doc edit recomputes doc, types and diagnostics without touching the code arm" {
+    provide { std.sys.MemFs } {
+        let rt: cicatrix.engine.Runtime = cicatrix.engine.Runtime.new(cicatrix.engine.Options { event_capacity: 4096u64 })?
+        defer g11_close_rt(move rt)
+        cicatrix.examples.declare_pipeline(mut rt)?
+        cicatrix.examples.seed_inputs(mut rt)?
+        g11_gather_all(rt)?
+        let mark: u64 = cicatrix.engine.Runtime.events(rt).len()
+        let _ = cicatrix.engine.Runtime.set(mut rt, cicatrix.examples.query_id("doc_source"), cicatrix.core.Key.from_str(cicatrix.examples.FILE_A), cicatrix.core.Value.from_str(cicatrix.examples.DOC_A_EDIT))?
+        let _ = g11_gather(rt, cicatrix.examples.FILE_A)?
+        let tail: Vec<cicatrix.obs.Event> = g11_events_since(rt, mark)
+        assert cicatrix.examples.count_executions(tail) == 3u64
+        assert cicatrix.examples.count_executions_for(tail, "doc") == 1u64
+        assert cicatrix.examples.count_executions_for(tail, "types") == 1u64
+        assert cicatrix.examples.count_executions_for(tail, "diagnostics") == 1u64
+        assert cicatrix.examples.count_executions_for(tail, "tokens") == 0u64
+        assert cicatrix.examples.count_executions_for(tail, "names") == 0u64
+    }
+}
+
+test "gate G11: the token edit changes the diagnostics value" {
+    provide { std.sys.MemFs } {
+        let rt: cicatrix.engine.Runtime = cicatrix.engine.Runtime.new(cicatrix.engine.Options { event_capacity: 4096u64 })?
+        defer g11_close_rt(move rt)
+        cicatrix.examples.declare_pipeline(mut rt)?
+        cicatrix.examples.seed_inputs(mut rt)?
+        let before: str = g11_text(g11_gather(rt, cicatrix.examples.FILE_A)?)
+        let _ = cicatrix.engine.Runtime.set(mut rt, cicatrix.examples.query_id("source"), cicatrix.core.Key.from_str(cicatrix.examples.FILE_A), cicatrix.core.Value.from_str(cicatrix.examples.SOURCE_A_TOKEN))?
+        let after: str = g11_text(g11_gather(rt, cicatrix.examples.FILE_A)?)
+        assert before != after
+        assert before.contains("alpha")
+        assert after.contains("omega")
+    }
+}
