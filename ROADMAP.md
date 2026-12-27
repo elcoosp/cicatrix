@@ -25,6 +25,9 @@ rows:
   - id: R11 status: done  gate: G11 deps: [R3]                    est_agent_days: 1.5  lane: examples
   - id: R12 status: done  gate: G12 deps: [R3, R6]                est_agent_days: 2    lane: tests
   - id: R13 status: done  gate: G13 deps: [R10]                   est_agent_days: 3    lane: perf
+  - id: R14 status: todo  gate: G14 deps: [R13]                   est_agent_days: 3    lane: hardening
+  - id: R15 status: todo  gate: G15 deps: [R13]                   est_agent_days: 1    lane: docs
+  - id: R16 status: todo  gate: G16 deps: [R13]                   est_agent_days: 2    lane: disk-hardening
 ```
 
 Status vocabulary: `todo` → `active` → `gated` (gate green, waiting on review) → `done`; `blocked: <reason>`
@@ -69,6 +72,9 @@ flowchart LR
 | `examples` | `examples/`, `examples/README.md`, `gates/g11.blood`, `evidence/G11.md` | §5.4, §6 | `engine/` |
 | `tests` | `gates/g12.blood`, `gates/model.blood`, `evidence/G12.md` | everything | lane packages |
 | `perf` | `memo/`, `engine/`, `bench/`, `slo.toml`, `gates/g13.blood`, `evidence/G13.md`, `docs/decisions/` | everything | other lanes |
+| `hardening` | `engine/`, `memo/`, `graph/`, `gates/g14.blood`, `evidence/G14.md` | everything | `disk/`, `core/` |
+| `docs` | `README.md`, `ARCHITECTURE.md`, `docs/guide.md`, `gates/g15.blood`, `evidence/G15.md` | everything | lane packages |
+| `disk-hardening` | `disk/`, `gates/g16.blood`, `evidence/G16.md` | §9 | `engine/` |
 
 Cross-lane contract changes go through `docs/decisions/ADR-NNN-*.md` **first**, then one commit touching the
 contract (the skeleton files above), then the lane that consumes it. A row that finds a missing upstream
@@ -304,6 +310,39 @@ Closes the four R10 shortfalls without moving a threshold silently: every contra
 
 Gate G13: `blood test -k 'gate G13'` re-runs B1, B4, B5, B6, B7 with the SLO thresholds of `slo.toml` and
 asserts every one; `blood test` still passes G0–G12.
+
+### R14 — hardening: adversarial edge cases and invariants · lane `hardening` · gate G14
+
+Adversarial gate over the shipped engine, derived from the invariants I1–I14 in ARCHITECTURE §3:
+interleaved `set`/snapshot/snapshot-validation at stale revisions; chains 1,000 deep; empty keys, empty
+values, 1 MiB values, non-UTF-8 keys; dependency dedup and first-read order; cutoff on equal values across
+3 levels; cycle entered at depth > 1 and after a prior cycle error; cancel then `set` then reuse; eviction
+of an entry currently re-validated; restore after a format bump; `explain` on a missing slot; `dot` with
+duplicate edges; unicode query names. Fix every defect found in `engine/`, `memo/`, `graph/` in this lane.
+
+Gate G14: `blood test -k 'gate G14'` ≥ 30 tests, one per invariant or edge case, every one green, and
+`blood test` (full suite) still green.
+
+### R15 — docs reconciliation and guide · lane `docs` · gate G15
+
+ARCHITECTURE §12 and the README table must match `slo.toml` and ADR-001..004; add `docs/guide.md` (how to
+use the engine: a worked host query graph, snapshot loop, durable runtime, CLI tour, explain) checked
+against the shipped API; fix drift (e.g. the `doc` join note of the example, the ADR list, the R10/R13
+numbers).
+
+Gate G15: `blood test -k 'gate G15'` reads `slo.toml`, README and ARCHITECTURE.md and asserts every SLO
+number appears consistently in the three places, the ADR index lists every ADR file, and every frozen
+symbol of ARCHITECTURE §5 is present in the tree.
+
+### R16 — disk hardening: record fuzzing and store invariants · lane `disk-hardening` · gate G16
+
+Property and adversarial tests over `disk/`: random-byte records never trap; every prefix of a valid
+record is rejected; `decode(encode(e)) == e` over generated entries (0–64 deps, 0–4 KiB values, all three
+durabilities); pointer-free structural invariants of the store (no orphan, no duplicate digest, atomic
+replace leaves no `tmp/` file behind); store operations are idempotent; `gc` determinism across fresh
+handles; manifest epoch transitions. Fix defects found in `disk/` in this lane.
+
+Gate G16: `blood test -k 'gate G16'` ≥ 15 tests, all green, plus `blood check`.
 
 ---
 
