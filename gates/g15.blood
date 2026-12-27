@@ -1,0 +1,523 @@
+namespace cicatrix.gates
+
+// Gate G15 — R15 docs reconciliation: slo.toml vs ARCHITECTURE §12 vs README, the ADR index,
+// the frozen symbols of ARCHITECTURE §5, and the compiled usage examples of the README/guide.
+
+priv fn g15_read_path(path: str) -> str needs { std.sys.Fs } {
+    let t: str = try { std.sys.Fs.read_text(path)? } catch { e => { let _ = e; "" } }
+    t
+}
+
+priv fn g15_root() -> str needs { std.sys.Fs } {
+    let candidates: Vec<str> = Vec.new<str>()
+    candidates.push(".")
+    candidates.push("..")
+    candidates.push("../..")
+    for c in candidates {
+        let probe: str = std.path.join(c, "cicatrix.blood")
+        let exists: bool = try { std.sys.Fs.exists(probe)? } catch { e => { let _ = e; false } }
+        if exists { return c.clone() }
+    }
+    "."
+}
+
+priv fn g15_read(root: str, rel: str) -> str needs { std.sys.Fs } {
+    g15_read_path(std.path.join(root, rel))
+}
+
+priv fn g15_load_slo(root: str) -> Map<str, u64> needs { std.sys.Fs } {
+    let out: Map<str, u64> = Map.new<str, u64>()
+    let text: str = g15_read(root, "slo.toml")
+    for line in text.lines() {
+        let t: str = line.trim()
+        if t.len() > 0u64 {
+            if !t.starts_with("#") {
+                let eq: u64 = t.find("=") ?? 0u64
+                if eq > 0u64 && eq < t.len() {
+                    let k: str = t[0u64..eq].trim()
+                    let v: str = t[eq + 1u64..t.len()].trim()
+                    let n: u64 = std.num.parse_u64(v) ?? 0u64
+                    out.insert(k, n)
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn g15_get(slo: Map<str, u64>, key: str) -> u64 {
+    slo.lookup(key) ?? 0u64
+}
+
+priv fn g15_slo_keys() -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    out.push("b1_entries")
+    out.push("b1_hits")
+    out.push("b1_max_ns_per_hit")
+    out.push("b1_max_heap_allocs")
+    out.push("b2_queries")
+    out.push("b2_max_ms")
+    out.push("b2_max_ns_per_query")
+    out.push("b3_levels")
+    out.push("b3_nodes")
+    out.push("b3_max_executions")
+    out.push("b3_min_cutoffs")
+    out.push("b4_chains")
+    out.push("b4_chain_len")
+    out.push("b4_nodes")
+    out.push("b4_max_executions")
+    out.push("b4_max_cold_permille")
+    out.push("b4_min_hit_permille")
+    out.push("b5_chains")
+    out.push("b5_chain_len")
+    out.push("b5_min_speedup_milli")
+    out.push("b6_entries")
+    out.push("b6_roots")
+    out.push("b6_max_restore_ms")
+    out.push("b6_max_cold_permille")
+    out.push("b7_depth")
+    out.push("b7_max_cycle_ns")
+    out
+}
+
+/// Formats a permille value as the decimal percentage used by the docs (5 -> "0.5", 10 -> "1").
+priv fn g15_permille(v: u64) -> str {
+    let whole: u64 = v / 10u64
+    let frac: u64 = v % 10u64
+    if frac == 0u64 { "${whole}" } else { "${whole}.${frac}" }
+}
+
+/// Formats a milli value as the decimal multiplier used by the docs (2500 -> "2.5").
+priv fn g15_milli(v: u64) -> str {
+    let whole: u64 = v / 1000u64
+    let frac: u64 = v % 1000u64
+    if frac == 0u64 {
+        "${whole}"
+    } else if frac % 100u64 == 0u64 {
+        "${whole}.${frac / 100u64}"
+    } else if frac % 10u64 == 0u64 {
+        "${whole}.${frac / 10u64}"
+    } else {
+        "${whole}.${frac}"
+    }
+}
+
+/// The exact fragment both ARCHITECTURE §12 and README must contain for one SLO key.
+priv fn g15_fragment(key: str, v: u64) -> str {
+    if key == "b1_entries" { return "${v}" }
+    if key == "b1_hits" { return "${v}" }
+    if key == "b1_max_ns_per_hit" { return "≤ ${v} ns/hit" }
+    if key == "b1_max_heap_allocs" { return "≤ ${v} alloc" }
+    if key == "b2_queries" { return "${v}" }
+    if key == "b2_max_ms" { return "≤ ${v} ms" }
+    if key == "b2_max_ns_per_query" { return "≤ ${v / 1000u64} µs/query" }
+    if key == "b3_levels" { return "${v} levels" }
+    if key == "b3_nodes" { return "${v}" }
+    if key == "b3_max_executions" { return "≤ ${v} executions" }
+    if key == "b3_min_cutoffs" { return "≥ ${v} cutoff" }
+    if key == "b4_chains" { return "${v} chains" }
+    if key == "b4_chain_len" { return "${v}" }
+    if key == "b4_nodes" { return "${v}" }
+    if key == "b4_max_executions" { return "≤ ${v}" }
+    if key == "b4_max_cold_permille" { return "≤ ${g15_permille(v)} %" }
+    if key == "b4_min_hit_permille" { return "≥ ${g15_permille(v)} %" }
+    if key == "b5_chains" { return "${v} fibers" }
+    if key == "b5_chain_len" { return "${v}" }
+    if key == "b5_min_speedup_milli" { return "≥ ${g15_milli(v)}×" }
+    if key == "b6_entries" { return "${v}" }
+    if key == "b6_roots" { return "${v}" }
+    if key == "b6_max_restore_ms" { return "≤ ${v} ms" }
+    if key == "b6_max_cold_permille" { return "≤ ${g15_permille(v)} %" }
+    if key == "b7_depth" { return "depth ${v}" }
+    if key == "b7_max_cycle_ns" { return "≤ ${v / 1000u64} µs" }
+    ""
+}
+
+priv fn g15_list(dir: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } {
+    let lr: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try std.sys.Fs.list(dir)
+    match lr {
+        .Ok(v) => v,
+        .Err(_) => Vec.new<std.sys.DirEntry>(),
+    }
+}
+
+priv fn g15_is_ident_byte(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8
+}
+
+priv fn g15_named_symbol(line: str, prefix: str) -> str {
+    let rest: str = line[prefix.len()..].trim()
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < rest.len() {
+        let b: u8 = rest.byte(i)
+        if g15_is_ident_byte(b) {
+            out.push_byte(b & 127u8)
+            i = i + 1u64
+        } else {
+            break
+        }
+    }
+    out
+}
+
+priv fn g15_fn_symbol(line: str) -> str {
+    let rest: str = line[3u64..].trim()
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < rest.len() {
+        let b: u8 = rest.byte(i)
+        if g15_is_ident_byte(b) || b == 46u8 {
+            out.push_byte(b & 127u8)
+            i = i + 1u64
+        } else {
+            break
+        }
+    }
+    out
+}
+
+/// Drops the `cicatrix.<package>.` prefix from a qualified fn symbol so it matches the
+/// declaration spelling in the owning package (`cicatrix.core.Key.from_str` -> `Key.from_str`).
+priv fn g15_short_fn(sym: str) -> str {
+    let d1: u64 = sym.find(".") ?? 0u64
+    if d1 == 0u64 { return sym.clone() }
+    let rest: str = sym[d1 + 1u64..].clone()
+    let d2: u64 = rest.find(".") ?? 0u64
+    if d2 == 0u64 { return sym.clone() }
+    let out: str = ""
+    let i: u64 = d2 + 1u64
+    while i < rest.len() {
+        out.push_byte(rest.byte(i) & 127u8)
+        i = i + 1u64
+    }
+    out
+}
+
+/// Extracts every struct / enum / trait / const / fn name listed in ARCHITECTURE §5.
+priv fn g15_frozen_symbols(arch: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let start: u64 = arch.find("## 5. Frozen API v0.1") ?? 0u64
+    let end: u64 = arch.find("## 6. How a query is answered") ?? arch.len()
+    if end > start {
+        let section: str = arch[start..end]
+        for line in section.lines() {
+            let t: str = line.trim()
+            if t.starts_with("pub struct ") {
+                out.push(g15_named_symbol(t, "pub struct "))
+            } else if t.starts_with("pub enum ") {
+                out.push(g15_named_symbol(t, "pub enum "))
+            } else if t.starts_with("pub trait ") {
+                out.push(g15_named_symbol(t, "pub trait "))
+            } else if t.starts_with("pub const ") {
+                out.push(g15_named_symbol(t, "pub const "))
+            } else if t.starts_with("fn ") {
+                let sym: str = g15_fn_symbol(t)
+                if sym.len() > 0u64 { out.push(g15_short_fn(sym)) }
+            }
+        }
+    }
+    out
+}
+
+priv fn g15_join_blood(dir: str) -> str needs { std.sys.Fs } {
+    let out: str = ""
+    let entries: Vec<std.sys.DirEntry> = g15_list(dir)
+    for ent in entries {
+        let name: str = ent.name.clone()
+        let p: str = std.path.join(dir, name)
+        if ent.kind == std.sys.FileKind.Dir {
+            if name != ".git" && name != "target" && name != "node_modules" {
+                out.push(g15_join_blood(p))
+            }
+        } else if name.ends_with(".blood") {
+            out.push(g15_read_path(p))
+            out.push("\n")
+        }
+    }
+    out
+}
+
+priv fn g15_source_tree(root: str) -> str needs { std.sys.Fs } {
+    let out: str = ""
+    out.push(g15_read_path(std.path.join(root, "cicatrix.blood")))
+    let lanes: Vec<str> = Vec.new<str>()
+    lanes.push("core")
+    lanes.push("memo")
+    lanes.push("graph")
+    lanes.push("engine")
+    lanes.push("disk")
+    lanes.push("obs")
+    for lane in lanes {
+        out.push(g15_join_blood(std.path.join(root, lane)))
+    }
+    out
+}
+
+priv fn g15_close_snap(move snap: cicatrix.engine.Snapshot) {
+    cicatrix.engine.Snapshot.close(move snap)
+}
+
+priv fn g15_close_rt(move rt: cicatrix.engine.Runtime) needs { std.sys.Fs } {
+    let _ = try { cicatrix.engine.Runtime.close(move rt)? } catch { e => { let _ = e; 0u64 } }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The compiled equivalent of the README quick start. Gate compilation proves the snippet uses
+// only shipped API; the test below also checks the README carries the same calls.
+// ---------------------------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct G15SourceLen {}
+
+impl cicatrix.engine.Query for G15SourceLen {
+    fn spec() -> cicatrix.core.Spec {
+        cicatrix.core.Spec { name: "g15_source_len", version: 1u32, kind: .Derived, durability: .Low }
+    }
+
+    fn compute(db: cicatrix.engine.Db, key: cicatrix.core.Key) -> cicatrix.core.Value fails { cicatrix.core.Error } {
+        let src: cicatrix.core.Value = cicatrix.engine.Db.get_by(
+            db,
+            cicatrix.core.QueryId { name: "g15_source", version: 1u32 },
+            key,
+        )?
+        match cicatrix.core.Value.as_str(src) {
+            .Some(s) => cicatrix.core.Value.from_u64(s.len()),
+            .None => cicatrix.core.Value.from_u64(0u64),
+        }
+    }
+}
+
+priv fn g15_quickstart_demo() -> u64 needs { std.sys.Fs } fails { cicatrix.core.Error } {
+    let rt: cicatrix.engine.Runtime = cicatrix.engine.Runtime.new(cicatrix.engine.Options { event_capacity: 1024u64 })?
+    defer g15_close_rt(move rt)
+    let source: cicatrix.core.QueryId = cicatrix.engine.Runtime.input(mut rt, cicatrix.core.Spec {
+        name: "g15_source", version: 1u32, kind: .Input, durability: .Low,
+    })?
+    let _ = cicatrix.engine.Runtime.declare<G15SourceLen>(mut rt)?
+    let key: cicatrix.core.Key = cicatrix.core.Key.from_str("a.bf")
+    let _ = cicatrix.engine.Runtime.set(mut rt, source, key, cicatrix.core.Value.from_str("fn alpha() {}"))?
+    let snap: cicatrix.engine.Snapshot = cicatrix.engine.Runtime.snapshot(rt)?
+    defer g15_close_snap(move snap)
+    let out: cicatrix.core.Value = cicatrix.engine.Snapshot.get<G15SourceLen>(snap, key)?
+    cicatrix.core.Value.as_u64(out) ?? 0u64
+}
+
+@derive(Copy)
+priv struct G15DurableLen {}
+
+impl cicatrix.engine.Query for G15DurableLen {
+    fn spec() -> cicatrix.core.Spec {
+        cicatrix.core.Spec { name: "g15_src_len", version: 1u32, kind: .Derived, durability: .Low }
+    }
+
+    fn compute(db: cicatrix.engine.Db, key: cicatrix.core.Key) -> cicatrix.core.Value fails { cicatrix.core.Error } {
+        let v: cicatrix.core.Value = cicatrix.engine.Db.get_by(
+            db,
+            cicatrix.core.QueryId { name: "g15_src", version: 1u32 },
+            key,
+        )?
+        match cicatrix.core.Value.as_str(v) {
+            .Some(s) => cicatrix.core.Value.from_u64(s.len()),
+            .None => cicatrix.core.Value.from_u64(0u64),
+        }
+    }
+}
+
+priv fn g15_durable_write(dir: str) -> u64 needs { std.sys.Fs } fails { cicatrix.core.Error } {
+    let rt: cicatrix.engine.Runtime = cicatrix.engine.Runtime.new(cicatrix.engine.Options {
+        dir: dir.clone(), event_capacity: 64u64,
+    })?
+    defer g15_close_rt(move rt)
+    let source: cicatrix.core.QueryId = cicatrix.engine.Runtime.input(mut rt, cicatrix.core.Spec {
+        name: "g15_src", version: 1u32, kind: .Input, durability: .Low,
+    })?
+    let _ = cicatrix.engine.Runtime.declare<G15DurableLen>(mut rt)?
+    let key: cicatrix.core.Key = cicatrix.core.Key.from_str("f.bf")
+    let _ = cicatrix.engine.Runtime.set(mut rt, source, key, cicatrix.core.Value.from_str("abcdefg"))?
+    let snap: cicatrix.engine.Snapshot = cicatrix.engine.Runtime.snapshot(rt)?
+    defer g15_close_snap(move snap)
+    let v: cicatrix.core.Value = cicatrix.engine.Snapshot.get<G15DurableLen>(snap, key)?
+    let n: u64 = cicatrix.core.Value.as_u64(v) ?? 0u64
+    let _ = cicatrix.engine.Runtime.flush(mut rt)?
+    n
+}
+
+priv fn g15_durable_reopen(dir: str) -> u64 needs { std.sys.Fs } fails { cicatrix.core.Error } {
+    let rt: cicatrix.engine.Runtime = cicatrix.engine.Runtime.new(cicatrix.engine.Options {
+        dir: dir.clone(), event_capacity: 64u64,
+    })?
+    defer g15_close_rt(move rt)
+    let _ = cicatrix.engine.Runtime.input(mut rt, cicatrix.core.Spec {
+        name: "g15_src", version: 1u32, kind: .Input, durability: .Low,
+    })?
+    let _ = cicatrix.engine.Runtime.declare<G15DurableLen>(mut rt)?
+    let key: cicatrix.core.Key = cicatrix.core.Key.from_str("f.bf")
+    let snap: cicatrix.engine.Snapshot = cicatrix.engine.Runtime.snapshot(rt)?
+    defer g15_close_snap(move snap)
+    let v: cicatrix.core.Value = cicatrix.engine.Snapshot.get<G15DurableLen>(snap, key)?
+    let n: u64 = cicatrix.core.Value.as_u64(v) ?? 0u64
+    let execs: u64 = cicatrix.engine.Runtime.stats(rt).executions
+    if execs == 0u64 { n } else { n + 1000u64 }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tests.
+// ---------------------------------------------------------------------------------------------
+
+test "gate G15: every slo.toml key value appears consistently in ARCHITECTURE and README" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let root: str = g15_root()
+        let slo: Map<str, u64> = g15_load_slo(root)
+        let keys: Vec<str> = g15_slo_keys()
+        assert slo.len() == 26u64
+        assert keys.len() == 26u64
+        let arch: str = g15_read(root, "ARCHITECTURE.md")
+        let readme: str = g15_read(root, "README.md")
+        assert arch.len() > 0u64
+        assert readme.len() > 0u64
+        let missing_arch: u64 = 0u64
+        let missing_readme: u64 = 0u64
+        for k in keys {
+            let v: u64 = g15_get(slo, k)
+            let frag: str = g15_fragment(k, v)
+            if frag.len() == 0u64 { missing_arch = missing_arch + 1u64 }
+            if !arch.contains(frag) { missing_arch = missing_arch + 1u64 }
+            if !readme.contains(frag) { missing_readme = missing_readme + 1u64 }
+        }
+        assert missing_arch == 0u64
+        assert missing_readme == 0u64
+    }
+}
+
+test "gate G15: the stale pre-ADR SLO numbers are gone from both documents" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let root: str = g15_root()
+        let arch: str = g15_read(root, "ARCHITECTURE.md")
+        let readme: str = g15_read(root, "README.md")
+        assert arch.len() > 0u64
+        assert readme.len() > 0u64
+        assert !arch.contains("≥ 3.0×")
+        assert !readme.contains("≥ 3.0×")
+        assert !arch.contains("≤ 100 ms")
+        assert !readme.contains("≤ 100 ms")
+        assert !arch.contains("heap_allocs: 0")
+        assert !readme.contains("heap_allocs: 0")
+        assert !arch.contains("0 heap allocations")
+        assert !arch.contains("returned in ≤ 5 µs")
+        assert !readme.contains("≤ 5 µs |")
+        assert !arch.contains("bench/run.blood")
+        assert !readme.contains("bench/run.blood")
+    }
+}
+
+test "gate G15: the ADR index in README lists every docs/decisions/ADR file" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let root: str = g15_root()
+        let readme: str = g15_read(root, "README.md")
+        let dir: str = std.path.join(root, "docs/decisions")
+        let entries: Vec<std.sys.DirEntry> = g15_list(dir)
+        let adrs: u64 = 0u64
+        let missing: u64 = 0u64
+        for ent in entries {
+            let name: str = ent.name.clone()
+            if ent.kind != std.sys.FileKind.Dir && name.starts_with("ADR-") && name.ends_with(".md") {
+                adrs = adrs + 1u64
+                if !readme.contains(name) { missing = missing + 1u64 }
+                let body: str = g15_read_path(std.path.join(dir, name))
+                if !body.starts_with("# ADR-") { missing = missing + 1u64 }
+            }
+        }
+        assert adrs >= 4u64
+        assert missing == 0u64
+    }
+}
+
+test "gate G15: every frozen symbol of ARCHITECTURE §5 exists in the source tree" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let root: str = g15_root()
+        let arch: str = g15_read(root, "ARCHITECTURE.md")
+        let symbols: Vec<str> = g15_frozen_symbols(arch)
+        assert symbols.len() >= 80u64
+        let tree: str = g15_source_tree(root)
+        assert tree.len() > 1000u64
+        let missing: u64 = 0u64
+        for sym in symbols {
+            if !tree.contains(sym) { missing = missing + 1u64 }
+        }
+        assert missing == 0u64
+    }
+}
+
+test "gate G15: the README quick start compiles against the shipped API" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let root: str = g15_root()
+        let readme: str = g15_read(root, "README.md")
+        assert readme.contains("impl cicatrix.engine.Query for SourceLen")
+        assert readme.contains("cicatrix.engine.Runtime.set")
+        assert readme.contains("cicatrix.engine.Snapshot.get<SourceLen>")
+        assert readme.contains("cicatrix.engine.Runtime.close")
+        let n: u64 = g15_quickstart_demo()?
+        assert n == 13u64
+    }
+}
+
+test "gate G15: the guide's durable loop round-trips through a TempDir store" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("cicatrix-g15")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir: str = std.r#test.TempDir.path(td)
+        let first: u64 = g15_durable_write(dir)?
+        assert first == 7u64
+        let reopened: u64 = g15_durable_reopen(dir)?
+        assert reopened == 7u64
+    }
+}
+
+test "gate G15: docs/guide.md covers the end-to-end surfaces and the CLI tour" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let root: str = g15_root()
+        let guide: str = g15_read(root, "docs/guide.md")
+        assert guide.len() > 1000u64
+        assert guide.contains("impl cicatrix.engine.Query")
+        assert guide.contains("Runtime.set")
+        assert guide.contains("Runtime.snapshot")
+        assert guide.contains("Snapshot.get")
+        assert guide.contains("Runtime.flush")
+        assert guide.contains("Runtime.explain")
+        assert guide.contains("Runtime.dot")
+        assert guide.contains("cicatrix.cli.run")
+        assert guide.contains("./cicatrix version")
+        assert guide.contains("./cicatrix inspect")
+        assert guide.contains("./cicatrix list")
+        assert guide.contains("./cicatrix verify")
+        assert guide.contains("./cicatrix gc")
+        assert guide.contains("./cicatrix explain")
+        assert guide.contains("./cicatrix dot")
+        assert !guide.contains("bench/run.blood")
+    }
+}
+
+test "gate G15: every CLI subcommand in the guide exists in the cli package" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let root: str = g15_root()
+        let guide: str = g15_read(root, "docs/guide.md")
+        let source: str = g15_read(root, "cli/main.blood")
+        assert guide.len() > 0u64
+        assert source.len() > 0u64
+        let cmds: Vec<str> = Vec.new<str>()
+        cmds.push("version")
+        cmds.push("inspect")
+        cmds.push("list")
+        cmds.push("verify")
+        cmds.push("gc")
+        cmds.push("explain")
+        cmds.push("dot")
+        let missing: u64 = 0u64
+        for c in cmds {
+            if !guide.contains("./cicatrix ${c}") { missing = missing + 1u64 }
+            if !source.contains("cmd == \"${c}\"") { missing = missing + 1u64 }
+        }
+        assert missing == 0u64
+    }
+}
