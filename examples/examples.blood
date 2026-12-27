@@ -1,7 +1,342 @@
 namespace cicatrix.examples
 
-/// The worked example of README §Use cases: a miniature compiler pipeline
-/// (source → tokens → names → types → diagnostics) wired as cicatrix queries (ROADMAP R11).
-pub fn cicatrix.examples.compiler_demo() -> u64 {
-    0u64
+/// The three source files the demo compiles.
+pub const cicatrix.examples.FILE_A: str = "a.bf"
+pub const cicatrix.examples.FILE_B: str = "b.bf"
+pub const cicatrix.examples.FILE_C: str = "c.bf"
+
+/// The cold-run sources, the comment edit and the token edit of `a.bf`.
+pub const cicatrix.examples.SOURCE_A: str = "fn alpha(x: Int) -> Int { return x }\n"
+pub const cicatrix.examples.SOURCE_A_COMMENT: str = "fn alpha(x: Int) -> Int { return x } // a comment\n"
+pub const cicatrix.examples.SOURCE_A_TOKEN: str = "fn omega(x: Int) -> Int { return x } // a comment\n"
+pub const cicatrix.examples.SOURCE_B: str = "let beta = alpha(1)\n"
+pub const cicatrix.examples.SOURCE_C: str = "let gamma = beta + 2\n"
+
+/// The documentation inputs (the second arm of the diamond into `types`).
+pub const cicatrix.examples.DOC_A: str = "alpha adds one"
+pub const cicatrix.examples.DOC_B: str = "beta stores alpha(1)"
+pub const cicatrix.examples.DOC_C: str = "gamma is beta plus two"
+pub const cicatrix.examples.DOC_A_EDIT: str = "alpha adds one, now documented"
+
+/// The numbers `examples/README.md` claims for the three demo phases.
+pub const cicatrix.examples.COLD_EXECUTIONS: u64 = 15u64
+pub const cicatrix.examples.COLD_PER_QUERY: u64 = 3u64
+pub const cicatrix.examples.COMMENT_EXECUTIONS: u64 = 1u64
+pub const cicatrix.examples.COMMENT_CUTOFFS: u64 = 1u64
+pub const cicatrix.examples.COMMENT_VALIDATIONS: u64 = 4u64
+pub const cicatrix.examples.TOKEN_EXECUTIONS: u64 = 4u64
+pub const cicatrix.examples.TOKEN_CUTOFFS: u64 = 0u64
+pub const cicatrix.examples.TOKEN_VALIDATIONS: u64 = 1u64
+pub const cicatrix.examples.TOKEN_DOC_EXECUTIONS: u64 = 0u64
+
+/// The observed event counts of one `run_demo` run.
+@derive(Eq, Show)
+pub struct DemoReport {
+    pub cold_executions: u64
+    pub cold_cutoffs: u64
+    pub cold_validations: u64
+    pub comment_executions: u64
+    pub comment_cutoffs: u64
+    pub comment_validations: u64
+    pub token_executions: u64
+    pub token_cutoffs: u64
+    pub token_validations: u64
+    pub token_doc_executions: u64
+}
+
+pub fn cicatrix.examples.file_names() -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    out.push(cicatrix.examples.FILE_A.clone())
+    out.push(cicatrix.examples.FILE_B.clone())
+    out.push(cicatrix.examples.FILE_C.clone())
+    out
+}
+
+pub fn cicatrix.examples.source_spec() -> cicatrix.core.Spec {
+    cicatrix.core.Spec { name: "source", version: 1u32, kind: .Input, durability: .Low }
+}
+
+pub fn cicatrix.examples.doc_source_spec() -> cicatrix.core.Spec {
+    cicatrix.core.Spec { name: "doc_source", version: 1u32, kind: .Input, durability: .Low }
+}
+
+pub fn cicatrix.examples.query_id(name: str) -> cicatrix.core.QueryId {
+    cicatrix.core.QueryId { name: name.clone(), version: 1u32 }
+}
+
+priv fn cicatrix.examples.derived(name: str) -> cicatrix.core.Spec {
+    cicatrix.core.Spec { name: name.clone(), version: 1u32, kind: .Derived, durability: .Low }
+}
+
+priv fn cicatrix.examples.text_of(v: cicatrix.core.Value, fallback: str) -> str {
+    match cicatrix.core.Value.as_str(v) {
+        .Some(s) => s,
+        .None => fallback.clone(),
+    }
+}
+
+/// Strips `//` comments and collapses whitespace to single spaces.
+priv fn cicatrix.examples.tokenize(src: str) -> str {
+    let out: str = ""
+    let tok: str = ""
+    let first: bool = true
+    let i: u64 = 0u64
+    let n: u64 = src.len()
+    while i < n {
+        let b: u8 = src.byte(i)
+        if b == 47u8 && i + 1u64 < n && src.byte(i + 1u64) == 47u8 {
+            if tok.len() > 0u64 {
+                if !first { out.push(" ") }
+                out.push(tok)
+                first = false
+                tok = ""
+            }
+            while i < n && src.byte(i) != 10u8 {
+                i = i + 1u64
+            }
+        } else if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            if tok.len() > 0u64 {
+                if !first { out.push(" ") }
+                out.push(tok)
+                first = false
+                tok = ""
+            }
+            i = i + 1u64
+        } else {
+            if b < 128u8 { tok.push_byte(b) }
+            i = i + 1u64
+        }
+    }
+    if tok.len() > 0u64 {
+        if !first { out.push(" ") }
+        out.push(tok)
+    }
+    out
+}
+
+/// Keeps the tokens that start with an ASCII letter or `_`, comma-separated.
+priv fn cicatrix.examples.names_of(tokens: str) -> str {
+    let out: str = ""
+    let first: bool = true
+    for tok in tokens.split(" ") {
+        if tok.len() > 0u64 {
+            let b: u8 = tok.byte(0u64)
+            let is_name: bool = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+            if is_name {
+                if !first { out.push(",") }
+                out.push(tok)
+                first = false
+            }
+        }
+    }
+    out
+}
+
+/// `tokens`: source minus comments and whitespace (the value is text).
+@derive(Copy)
+pub struct TokensQuery {}
+
+impl cicatrix.engine.Query for TokensQuery {
+    fn spec() -> cicatrix.core.Spec { cicatrix.examples.derived("tokens") }
+    fn compute(db: cicatrix.engine.Db, key: cicatrix.core.Key) -> cicatrix.core.Value fails { cicatrix.core.Error } {
+        let raw: cicatrix.core.Value = cicatrix.engine.Db.get_by(db, cicatrix.examples.query_id("source"), key)?
+        let src: str = cicatrix.examples.text_of(raw, "")
+        cicatrix.core.Value.from_str(cicatrix.examples.tokenize(src))
+    }
+}
+
+/// `names`: the identifiers of the token stream, comma-separated.
+@derive(Copy)
+pub struct NamesQuery {}
+
+impl cicatrix.engine.Query for NamesQuery {
+    fn spec() -> cicatrix.core.Spec { cicatrix.examples.derived("names") }
+    fn compute(db: cicatrix.engine.Db, key: cicatrix.core.Key) -> cicatrix.core.Value fails { cicatrix.core.Error } {
+        let raw: cicatrix.core.Value = cicatrix.engine.Db.get_by(db, cicatrix.examples.query_id("tokens"), key)?
+        let tokens: str = cicatrix.examples.text_of(raw, "")
+        cicatrix.core.Value.from_str(cicatrix.examples.names_of(tokens))
+    }
+}
+
+/// `doc`: the documentation arm of the diamond into `types`.
+@derive(Copy)
+pub struct DocQuery {}
+
+impl cicatrix.engine.Query for DocQuery {
+    fn spec() -> cicatrix.core.Spec { cicatrix.examples.derived("doc") }
+    fn compute(db: cicatrix.engine.Db, key: cicatrix.core.Key) -> cicatrix.core.Value fails { cicatrix.core.Error } {
+        let raw: cicatrix.core.Value = cicatrix.engine.Db.get_by(db, cicatrix.examples.query_id("doc_source"), key)?
+        let text: str = cicatrix.examples.text_of(raw, "")
+        cicatrix.core.Value.from_str(text.trim())
+    }
+}
+
+/// `types`: the diamond join of the code arm (`names`) and the docs arm (`doc`).
+@derive(Copy)
+pub struct TypesQuery {}
+
+impl cicatrix.engine.Query for TypesQuery {
+    fn spec() -> cicatrix.core.Spec { cicatrix.examples.derived("types") }
+    fn compute(db: cicatrix.engine.Db, key: cicatrix.core.Key) -> cicatrix.core.Value fails { cicatrix.core.Error } {
+        let names_v: cicatrix.core.Value = cicatrix.engine.Db.get_by(db, cicatrix.examples.query_id("names"), key)?
+        let doc_v: cicatrix.core.Value = cicatrix.engine.Db.get_by(db, cicatrix.examples.query_id("doc"), key)?
+        let names: str = cicatrix.examples.text_of(names_v, "")
+        let docs: str = cicatrix.examples.text_of(doc_v, "")
+        cicatrix.core.Value.from_str("${names} | ${docs}")
+    }
+}
+
+/// `diagnostics`: the root of the pipeline; reports what `types` produced.
+@derive(Copy)
+pub struct DiagnosticsQuery {}
+
+impl cicatrix.engine.Query for DiagnosticsQuery {
+    fn spec() -> cicatrix.core.Spec { cicatrix.examples.derived("diagnostics") }
+    fn compute(db: cicatrix.engine.Db, key: cicatrix.core.Key) -> cicatrix.core.Value fails { cicatrix.core.Error } {
+        let raw: cicatrix.core.Value = cicatrix.engine.Db.get_by(db, cicatrix.examples.query_id("types"), key)?
+        let text: str = cicatrix.examples.text_of(raw, "")
+        cicatrix.core.Value.from_str("ok:${text}")
+    }
+}
+
+/// Declares the pipeline's two inputs and five derived queries on `rt`.
+pub fn cicatrix.examples.declare_pipeline(mut rt: cicatrix.engine.Runtime) -> () fails { cicatrix.core.Error } {
+    let _ = cicatrix.engine.Runtime.input(mut rt, cicatrix.examples.source_spec())?
+    let _ = cicatrix.engine.Runtime.input(mut rt, cicatrix.examples.doc_source_spec())?
+    let _ = cicatrix.engine.Runtime.declare<TokensQuery>(mut rt)?
+    let _ = cicatrix.engine.Runtime.declare<NamesQuery>(mut rt)?
+    let _ = cicatrix.engine.Runtime.declare<DocQuery>(mut rt)?
+    let _ = cicatrix.engine.Runtime.declare<TypesQuery>(mut rt)?
+    let _ = cicatrix.engine.Runtime.declare<DiagnosticsQuery>(mut rt)?
+    ()
+}
+
+priv fn cicatrix.examples.close_rt(move rt: cicatrix.engine.Runtime) needs { std.sys.Fs } {
+    let _ = try { cicatrix.engine.Runtime.close(move rt)? } catch { e => { let _ = e; 0u64 } }
+}
+
+priv fn cicatrix.examples.close_snap(move snap: cicatrix.engine.Snapshot) {
+    cicatrix.engine.Snapshot.close(move snap)
+}
+
+/// Sets the three source files and their documentation inputs.
+pub fn cicatrix.examples.seed_inputs(mut rt: cicatrix.engine.Runtime) -> () fails { cicatrix.core.Error } {
+    let source: cicatrix.core.QueryId = cicatrix.examples.query_id("source")
+    let docs: cicatrix.core.QueryId = cicatrix.examples.query_id("doc_source")
+    let _ = cicatrix.engine.Runtime.set(mut rt, source, cicatrix.core.Key.from_str(cicatrix.examples.FILE_A), cicatrix.core.Value.from_str(cicatrix.examples.SOURCE_A))?
+    let _ = cicatrix.engine.Runtime.set(mut rt, source, cicatrix.core.Key.from_str(cicatrix.examples.FILE_B), cicatrix.core.Value.from_str(cicatrix.examples.SOURCE_B))?
+    let _ = cicatrix.engine.Runtime.set(mut rt, source, cicatrix.core.Key.from_str(cicatrix.examples.FILE_C), cicatrix.core.Value.from_str(cicatrix.examples.SOURCE_C))?
+    let _ = cicatrix.engine.Runtime.set(mut rt, docs, cicatrix.core.Key.from_str(cicatrix.examples.FILE_A), cicatrix.core.Value.from_str(cicatrix.examples.DOC_A))?
+    let _ = cicatrix.engine.Runtime.set(mut rt, docs, cicatrix.core.Key.from_str(cicatrix.examples.FILE_B), cicatrix.core.Value.from_str(cicatrix.examples.DOC_B))?
+    let _ = cicatrix.engine.Runtime.set(mut rt, docs, cicatrix.core.Key.from_str(cicatrix.examples.FILE_C), cicatrix.core.Value.from_str(cicatrix.examples.DOC_C))?
+    ()
+}
+
+pub fn cicatrix.examples.count_executions(events: Vec<cicatrix.obs.Event>) -> u64 {
+    let n: u64 = 0u64
+    for e in events {
+        match e {
+            .WillExecute { .. } => n = n + 1u64,
+            _ => {},
+        }
+    }
+    n
+}
+
+pub fn cicatrix.examples.count_executions_for(events: Vec<cicatrix.obs.Event>, name: str) -> u64 {
+    let n: u64 = 0u64
+    for e in events {
+        match e {
+            .WillExecute { query, .. } => {
+                if query.name == name { n = n + 1u64 }
+            },
+            _ => {},
+        }
+    }
+    n
+}
+
+pub fn cicatrix.examples.count_cutoffs(events: Vec<cicatrix.obs.Event>) -> u64 {
+    let n: u64 = 0u64
+    for e in events {
+        match e {
+            .DidCutoff { .. } => n = n + 1u64,
+            _ => {},
+        }
+    }
+    n
+}
+
+pub fn cicatrix.examples.count_validations(events: Vec<cicatrix.obs.Event>) -> u64 {
+    let n: u64 = 0u64
+    for e in events {
+        match e {
+            .DidValidate { .. } => n = n + 1u64,
+            _ => {},
+        }
+    }
+    n
+}
+
+priv fn cicatrix.examples.events_since(rt: cicatrix.engine.Runtime, start: u64) -> Vec<cicatrix.obs.Event> {
+    let all: Vec<cicatrix.obs.Event> = cicatrix.engine.Runtime.events(rt)
+    let out: Vec<cicatrix.obs.Event> = Vec.new<cicatrix.obs.Event>()
+    let i: u64 = start
+    while i < all.len() {
+        out.push(all[i].clone())
+        i = i + 1u64
+    }
+    out
+}
+
+/// Runs the three phases on one runtime and returns their measured event counts.
+pub fn cicatrix.examples.run_demo() -> DemoReport needs { std.sys.Fs } fails { cicatrix.core.Error } {
+    let rt: cicatrix.engine.Runtime = cicatrix.engine.Runtime.new(cicatrix.engine.Options { event_capacity: 4096u64 })?
+    defer cicatrix.examples.close_rt(move rt)
+    cicatrix.examples.declare_pipeline(mut rt)?
+    cicatrix.examples.seed_inputs(mut rt)?
+    let diag: cicatrix.core.QueryId = cicatrix.examples.query_id("diagnostics")
+    let source: cicatrix.core.QueryId = cicatrix.examples.query_id("source")
+
+    let mark_cold: u64 = cicatrix.engine.Runtime.events(rt).len()
+    let s0: cicatrix.engine.Snapshot = cicatrix.engine.Runtime.snapshot(rt)?
+    defer cicatrix.examples.close_snap(move s0)
+    let _ = cicatrix.engine.Snapshot.get_by(s0, diag, cicatrix.core.Key.from_str(cicatrix.examples.FILE_A))?
+    let _ = cicatrix.engine.Snapshot.get_by(s0, diag, cicatrix.core.Key.from_str(cicatrix.examples.FILE_B))?
+    let _ = cicatrix.engine.Snapshot.get_by(s0, diag, cicatrix.core.Key.from_str(cicatrix.examples.FILE_C))?
+    let cold_events: Vec<cicatrix.obs.Event> = cicatrix.examples.events_since(rt, mark_cold)
+    let mark_comment: u64 = mark_cold + cold_events.len()
+
+    let _ = cicatrix.engine.Runtime.set(mut rt, source, cicatrix.core.Key.from_str(cicatrix.examples.FILE_A), cicatrix.core.Value.from_str(cicatrix.examples.SOURCE_A_COMMENT))?
+    let s1: cicatrix.engine.Snapshot = cicatrix.engine.Runtime.snapshot(rt)?
+    defer cicatrix.examples.close_snap(move s1)
+    let _ = cicatrix.engine.Snapshot.get_by(s1, diag, cicatrix.core.Key.from_str(cicatrix.examples.FILE_A))?
+    let comment_events: Vec<cicatrix.obs.Event> = cicatrix.examples.events_since(rt, mark_comment)
+    let mark_token: u64 = mark_comment + comment_events.len()
+
+    let _ = cicatrix.engine.Runtime.set(mut rt, source, cicatrix.core.Key.from_str(cicatrix.examples.FILE_A), cicatrix.core.Value.from_str(cicatrix.examples.SOURCE_A_TOKEN))?
+    let s2: cicatrix.engine.Snapshot = cicatrix.engine.Runtime.snapshot(rt)?
+    defer cicatrix.examples.close_snap(move s2)
+    let _ = cicatrix.engine.Snapshot.get_by(s2, diag, cicatrix.core.Key.from_str(cicatrix.examples.FILE_A))?
+    let token_events: Vec<cicatrix.obs.Event> = cicatrix.examples.events_since(rt, mark_token)
+
+    let report: DemoReport = DemoReport {
+        cold_executions: cicatrix.examples.count_executions(cold_events),
+        cold_cutoffs: cicatrix.examples.count_cutoffs(cold_events),
+        cold_validations: cicatrix.examples.count_validations(cold_events),
+        comment_executions: cicatrix.examples.count_executions(comment_events),
+        comment_cutoffs: cicatrix.examples.count_cutoffs(comment_events),
+        comment_validations: cicatrix.examples.count_validations(comment_events),
+        token_executions: cicatrix.examples.count_executions(token_events),
+        token_cutoffs: cicatrix.examples.count_cutoffs(token_events),
+        token_validations: cicatrix.examples.count_validations(token_events),
+        token_doc_executions: cicatrix.examples.count_executions_for(token_events, "doc"),
+    }
+    report
+}
+
+/// The demo entry point: runs the pipeline and returns the total executions it observed.
+pub fn cicatrix.examples.compiler_demo() -> u64 needs { std.sys.Fs } fails { cicatrix.core.Error } {
+    let r: DemoReport = cicatrix.examples.run_demo()?
+    r.cold_executions + r.comment_executions + r.token_executions
 }
