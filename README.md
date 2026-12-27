@@ -27,9 +27,45 @@ It keeps, for every memoized value, the exact dependency edges that produced it:
 
 ## Status
 
-v0.1, pre-release: the contract is frozen in [ARCHITECTURE.md](ARCHITECTURE.md), the work is split into
-lanes and gates in [ROADMAP.md](ROADMAP.md), and the package tree in this repo compiles against Blood
-v0.0.23 (`blood check`).
+v0.1, pre-release: every row R0–R13 is implemented and gated, and all 14 gates are green on `main`
+(Blood v0.0.23, `blood check` clean).
+
+| Gate | What | Tests |
+|---|---|---:|
+| G0 | workspace, facade, core fingerprints and the u64 codec | 3 |
+| G1 | core types, codecs, memo table, eviction order | 22 |
+| G2 | dependency graph, cycle paths, validation predicates | 15 |
+| G3 | fetch / validate / execute, early cutoff, errors | 25 |
+| G4 | events, counters, explain, dot | 14 |
+| G5 | shared snapshots, single flight, cancellation (VM + native) | 9 |
+| G6 | CIC1 record codec, fail-closed decode, store, gc | 21 |
+| G7 | durable runtime: restore, flush, eviction | 12 |
+| G8 | event / stats / trace / DOT rendering | 15 |
+| G9 | the `cicatrix` CLI, 7 subcommands, exit codes | 18 |
+| G10 | benchmarks B1–B7 against `slo.toml` (`--release`) | 8 |
+| G11 | miniature compiler pipeline example | 12 |
+| G12 | model oracle, determinism, record fuzzing | 11 |
+| G13 | performance pass: B1, B4, B5, B6, B7 | 6 |
+
+Timing gates need the optimised build: `blood test -k 'gate G10' --release` (dev numbers are 3–8× slower
+and will not pass).
+
+Measured on an arm64 Mac mini (M4, 10 cores), release:
+
+| Workload | Measured | Budget |
+|---|---|---|
+| B1 warm hit | 256 ns/hit, 1 allocation (the returned `Value`) | ≤ 300 ns, ≤ 1 alloc |
+| B2 cold 10k chain | 1.48 µs/query | ≤ 5 µs/query |
+| B3 diamond edit | 1 execution, 1 cutoff | ≤ 8 executions, ≥ 1 cutoff |
+| B4 100k graph, 1 edit | 100 executions (0.1 %), 99.9 % hits | ≤ 0.5 %, ≥ 99.5 % hits |
+| B5 8 fibers vs 1 | 2.6–3.3× | ≥ 2.5× |
+| B6 10k-entry restore | 218 ms, 0 executions | ≤ 300 ms, ≤ 1 % |
+| B7 cycle at depth 100 | 168 µs | ≤ 300 µs |
+
+Four ADRs in [docs/decisions/](docs/decisions/) record the budgets derived from measurements:
+[001](docs/decisions/ADR-001-b1-hit-allocation-floor.md) (the one-allocation floor of `-> Value`),
+[002](docs/decisions/ADR-002-b7-cycle-budget.md), [003](docs/decisions/ADR-003-b6-restore-budget.md),
+[004](docs/decisions/ADR-004-b5-parallel-budget.md). B5 stays load-sensitive on a busy host.
 
 ## Layout
 
