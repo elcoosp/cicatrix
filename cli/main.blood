@@ -1,8 +1,399 @@
 namespace cicatrix.cli
 
+/// The result of invoking the CLI: the text for stdout, diagnostics for stderr, and the process exit code.
+pub struct Outcome {
+    pub output: str
+    pub diagnostics: str
+    pub exit_code: u8
+}
+
+/// Exit code for a successful command.
+pub const cicatrix.cli.EXIT_OK: u8 = 0u8
+/// Exit code for a runtime failure (missing store, missing entry, I/O error).
+pub const cicatrix.cli.EXIT_RUNTIME: u8 = 1u8
+/// Exit code for a malformed command line.
+pub const cicatrix.cli.EXIT_USAGE: u8 = 2u8
+/// Exit code for `verify` when at least one record is corrupt.
+pub const cicatrix.cli.EXIT_CORRUPT: u8 = 3u8
+
+priv const USAGE_LINE: str = "usage: cicatrix <version|inspect|list|verify|gc|explain|dot> ..."
+
+// ---------------------------------------------------------------------------------------------
+// Outcomes and diagnostics.
+// ---------------------------------------------------------------------------------------------
+
+priv fn ok_out(output: str) -> Outcome {
+    Outcome { output: output.clone(), diagnostics: "", exit_code: EXIT_OK }
+}
+
+priv fn usage_out(message: str) -> Outcome {
+    Outcome { output: "", diagnostics: "cicatrix: ${message}\n${USAGE_LINE}\n", exit_code: EXIT_USAGE }
+}
+
+priv fn runtime_out(message: str) -> Outcome {
+    Outcome { output: "", diagnostics: "cicatrix: ${message}\n", exit_code: EXIT_RUNTIME }
+}
+
+pub fn cicatrix.cli.render_error(e: cicatrix.core.Error) -> str {
+    match e {
+        .Cycle { path } => "cycle through ${path.len()} queries",
+        .Cancelled => "cancelled",
+        .MissingInput { query, key } => "missing input ${query.name}#${query.version} ${cicatrix.obs.hex8(key)}",
+        .UnknownQuery { query } => "unknown query ${query.name}#${query.version}",
+        .DuplicateQuery { query } => "duplicate query ${query.name}#${query.version}",
+        .BadValue { query, why } => "bad value for ${query.name}#${query.version}: ${why}",
+        .Corrupt { at, why } => "corrupt at ${at}: ${why}",
+        .Io { why } => "io: ${why}",
+        .Full { cap } => "full: cap ${cap}",
+        .Format { found, want } => "format ${found}, want ${want}",
+        .Unimplemented => "unimplemented",
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Small helpers over the std library.
+// ---------------------------------------------------------------------------------------------
+
+priv fn parse_u64_opt(s: str) -> Option<u64> {
+    let out: Option<u64> = try { Option.Some(std.num.parse_u64(s)?) } catch { std.Malformed { .. } | std.Overflow { .. } => Option.None }
+    out
+}
+
+priv fn fs_exists(path: str) -> bool needs { std.sys.Fs } fails { cicatrix.core.Error } {
+    let r: Result<bool, std.sys.IoError> = try std.sys.Fs.exists(path)
+    match r {
+        .Ok(v) => v,
+        .Err(e) => fail .Io { why: std.text.show(e) },
+    }
+}
+
+priv fn fs_list(path: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } fails { cicatrix.core.Error } {
+    let r: Result<Vec<std.sys.DirEntry>, std.sys.IoError> = try std.sys.Fs.list(path)
+    match r {
+        .Ok(v) => v,
+        .Err(e) => fail .Io { why: std.text.show(e) },
+    }
+}
+
+priv fn fs_size(path: str) -> u64 needs { std.sys.Fs } fails { cicatrix.core.Error } {
+    let r: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(path)
+    match r {
+        .Ok(st) => st.len,
+        .Err(e) => fail .Io { why: std.text.show(e) },
+    }
+}
+
+priv fn store_present(dir: str) -> bool needs { std.sys.Fs } fails { cicatrix.core.Error } {
+    fs_exists(std.path.join(dir, "manifest"))?
+}
+
+priv fn durability_name(d: cicatrix.core.Durability) -> str {
+    match d {
+        .Low => "low",
+        .Medium => "medium",
+        .High => "high",
+    }
+}
+
+priv fn cmp_entry(a: cicatrix.memo.Entry, b: cicatrix.memo.Entry) -> std.Ordering {
+    let n: std.Ordering = std.text.cmp(a.query.name, b.query.name)
+    if n != .Equal { return n }
+    if a.query.version < b.query.version { return .Less }
+    if a.query.version > b.query.version { return .Greater }
+    if a.key < b.key { return .Less }
+    if a.key > b.key { return .Greater }
+    .Equal
+}
+
+priv fn sorted_entries(entries: Vec<cicatrix.memo.Entry>) -> Vec<cicatrix.memo.Entry> {
+    let out: Vec<cicatrix.memo.Entry> = entries.clone()
+    out.sort_by { (a, b) -> std.Ordering => cicatrix.cli.cmp_entry(a, b) }
+    out
+}
+
+priv fn hex32(fp: cicatrix.core.Fingerprint) -> str {
+    let out: str = ""
+    let alphabet: str = "0123456789abcdef"
+    for i in 0..32u64 {
+        let b: u64 = fp.bytes[i].to_u64()
+        let hi: u64 = b >> 4u64
+        let lo: u64 = b & 15u64
+        out.push(alphabet[hi .. hi + 1u64])
+        out.push(alphabet[lo .. lo + 1u64])
+    }
+    out
+}
+
+/// Lowercases a hex string and rejects anything that is not 8 or 64 hex digits.
+priv fn normalize_hex(s: str) -> Option<str> {
+    let bytes: Vec<u8> = std.bytes.of_str(s)
+    let out: str = ""
+    for i in 0..bytes.len() {
+        let c: u8 = bytes[i]
+        if c >= 48u8 && c <= 57u8 {
+            out.push_byte(c)
+        } else if c >= 97u8 && c <= 102u8 {
+            out.push_byte(c)
+        } else if c >= 65u8 && c <= 70u8 {
+            out.push_byte(c + 32u8)
+        } else {
+            return Option.None
+        }
+    }
+    if out.len() != 8u64 && out.len() != 64u64 { return Option.None }
+    Option.Some(out)
+}
+
+/// Total size in bytes of every `.entry` record under `<dir>/entries`.
+priv fn store_bytes(dir: str) -> u64 needs { std.sys.Fs } fails { cicatrix.core.Error } {
+    let base: str = std.path.join(dir, "entries")
+    let total: u64 = 0u64
+    let shards: Vec<std.sys.DirEntry> = fs_list(base)?
+    for sh in shards {
+        if sh.kind == std.sys.FileKind.Dir {
+            let sub: str = std.path.join(base, sh.name)
+            let files: Vec<std.sys.DirEntry> = fs_list(sub)?
+            for f in files {
+                if f.kind != std.sys.FileKind.Dir && f.name.ends_with(".entry") {
+                    total = total + fs_size(std.path.join(sub, f.name))?
+                }
+            }
+        }
+    }
+    total
+}
+
+// ---------------------------------------------------------------------------------------------
+// Subcommands (ARCHITECTURE §11).
+// ---------------------------------------------------------------------------------------------
+
+priv fn version_cmd(args: [str]) -> Outcome {
+    if args.len() != 1u64 { return usage_out("version: unexpected argument") }
+    ok_out("cicatrix ${cicatrix.VERSION} format ${cicatrix.FORMAT}\n")
+}
+
+priv fn inspect_cmd(args: [str]) -> Outcome needs { std.sys.Fs } fails { cicatrix.core.Error } {
+    if args.len() != 2u64 { return usage_out("inspect: expected <dir>") }
+    let dir: str = args[1u64].clone()
+    if !store_present(dir)? {
+        return ok_out("empty\n")
+    }
+    let store: cicatrix.disk.Store = cicatrix.disk.Store.open(cicatrix.disk.Options { dir: dir.clone() })?
+    let count: u64 = cicatrix.disk.Store.count(store)
+    let epoch: u64 = cicatrix.disk.Store.epoch(store)
+    let bytes: u64 = store_bytes(dir)?
+    let out: str = "count ${count}\nbytes ${bytes}\nepoch ${epoch}\nformat ${cicatrix.FORMAT}\n"
+    ok_out(out)
+}
+
+priv fn list_cmd(args: [str]) -> Outcome needs { std.sys.Fs } fails { cicatrix.core.Error } {
+    let dir: str = ""
+    let has_dir: bool = false
+    let query: str = ""
+    let has_query: bool = false
+    let limit: u64 = 0u64
+    let has_limit: bool = false
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a: str = args[i]
+        if a == "--query" {
+            if i + 1u64 >= args.len() { return usage_out("list: --query needs a value") }
+            query = args[i + 1u64].clone()
+            has_query = true
+            i = i + 2u64
+        } else if a == "--limit" {
+            if i + 1u64 >= args.len() { return usage_out("list: --limit needs a value") }
+            match parse_u64_opt(args[i + 1u64]) {
+                .Some(v) => limit = v,
+                .None => return usage_out("list: --limit expects an unsigned integer"),
+            }
+            has_limit = true
+            i = i + 2u64
+        } else if a.starts_with("--") {
+            return usage_out("list: unknown option ${a}")
+        } else if !has_dir {
+            dir = a.clone()
+            has_dir = true
+            i = i + 1u64
+        } else {
+            return usage_out("list: unexpected argument ${a}")
+        }
+    }
+    if !has_dir { return usage_out("list: missing <dir>") }
+    if !store_present(dir)? {
+        return runtime_out("list: no store at ${dir}")
+    }
+    let store: cicatrix.disk.Store = cicatrix.disk.Store.open(cicatrix.disk.Options { dir: dir.clone() })?
+    let loaded: cicatrix.disk.Loaded = cicatrix.disk.Store.load_all(store)?
+    let entries: Vec<cicatrix.memo.Entry> = sorted_entries(loaded.entries)
+    let out: str = ""
+    let shown: u64 = 0u64
+    for e in entries {
+        if has_query && e.query.name != query { continue }
+        if has_limit && shown >= limit { break }
+        let k: str = cicatrix.obs.hex8(e.key)
+        let d: str = durability_name(e.durability)
+        out.push("${e.query.name}#${e.query.version} $k ${e.changed_at.epoch}.${e.changed_at.seq} ${e.value.len()} ${e.executions} $d\n")
+        shown = shown + 1u64
+    }
+    ok_out(out)
+}
+
+priv fn verify_cmd(args: [str]) -> Outcome needs { std.sys.Fs } fails { cicatrix.core.Error } {
+    if args.len() != 2u64 { return usage_out("verify: expected <dir>") }
+    let dir: str = args[1u64].clone()
+    if !store_present(dir)? {
+        return runtime_out("verify: no store at ${dir}")
+    }
+    let store: cicatrix.disk.Store = cicatrix.disk.Store.open(cicatrix.disk.Options { dir: dir.clone() })?
+    let report: cicatrix.disk.VerifyReport = cicatrix.disk.Store.verify(store)?
+    let out: str = "ok ${report.ok} corrupt ${report.corrupt} skipped ${report.skipped}\n"
+    if report.corrupt > 0u64 {
+        return Outcome { output: out, diagnostics: "", exit_code: EXIT_CORRUPT }
+    }
+    ok_out(out)
+}
+
+priv fn gc_cmd(args: [str]) -> Outcome needs { std.sys.Fs } fails { cicatrix.core.Error } {
+    let dir: str = ""
+    let has_dir: bool = false
+    let max_entries: u64 = 0u64
+    let dry_run: bool = false
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a: str = args[i]
+        if a == "--max-entries" {
+            if i + 1u64 >= args.len() { return usage_out("gc: --max-entries needs a value") }
+            match parse_u64_opt(args[i + 1u64]) {
+                .Some(v) => max_entries = v,
+                .None => return usage_out("gc: --max-entries expects an unsigned integer"),
+            }
+            i = i + 2u64
+        } else if a == "--dry-run" {
+            dry_run = true
+            i = i + 1u64
+        } else if a.starts_with("--") {
+            return usage_out("gc: unknown option ${a}")
+        } else if !has_dir {
+            dir = a.clone()
+            has_dir = true
+            i = i + 1u64
+        } else {
+            return usage_out("gc: unexpected argument ${a}")
+        }
+    }
+    if !has_dir { return usage_out("gc: missing <dir>") }
+    if !store_present(dir)? {
+        return runtime_out("gc: no store at ${dir}")
+    }
+    let store: cicatrix.disk.Store = cicatrix.disk.Store.open(cicatrix.disk.Options { dir: dir.clone() })?
+    let report: cicatrix.disk.GcReport = cicatrix.disk.Store.gc(mut store, max_entries, dry_run)?
+    ok_out("removed ${report.removed} bytes ${report.bytes}\n")
+}
+
+priv fn explain_cmd(args: [str]) -> Outcome needs { std.sys.Fs } fails { cicatrix.core.Error } {
+    if args.len() != 4u64 { return usage_out("explain: expected <dir> <query> <key8-or-full-hex>") }
+    let dir: str = args[1u64].clone()
+    let query: str = args[2u64].clone()
+    let key_hex: str = match normalize_hex(args[3u64]) {
+        .Some(v) => v,
+        .None => return usage_out("explain: key must be 8 or 64 hex digits"),
+    }
+    if !store_present(dir)? {
+        return runtime_out("explain: no store at ${dir}")
+    }
+    let store: cicatrix.disk.Store = cicatrix.disk.Store.open(cicatrix.disk.Options { dir: dir.clone() })?
+    let loaded: cicatrix.disk.Loaded = cicatrix.disk.Store.load_all(store)?
+    let entries: Vec<cicatrix.memo.Entry> = sorted_entries(loaded.entries)
+    for e in entries {
+        if e.query.name != query { continue }
+        if !hex32(e.key).starts_with(key_hex) { continue }
+        return ok_out("${trace_of(e)}\n")
+    }
+    runtime_out("explain: no entry for ${query} with key ${key_hex}")
+}
+
+priv fn trace_of(e: cicatrix.memo.Entry) -> str {
+    let deps: Vec<cicatrix.obs.TraceDep> = Vec.new<cicatrix.obs.TraceDep>()
+    for d in e.deps {
+        deps.push(cicatrix.obs.TraceDep {
+            query: d.query.clone(),
+            key: d.key,
+            changed_at: d.changed_at,
+            changed_since: d.changed_at > e.verified_at,
+        })
+    }
+    let reason: cicatrix.obs.Reason = if e.deps.is_empty() {
+        .Input
+    } else if e.verified_at > e.changed_at {
+        .Cached
+    } else {
+        .Computed
+    }
+    let trace: cicatrix.obs.Trace = cicatrix.obs.Trace {
+        query: e.query.clone(),
+        key: e.key,
+        value_fp: e.value_fp,
+        changed_at: e.changed_at,
+        verified_at: e.verified_at,
+        durability: e.durability,
+        executions: e.executions,
+        reason: reason,
+        deps: deps,
+    }
+    cicatrix.obs.render_trace(trace)
+}
+
+priv fn dot_cmd(args: [str]) -> Outcome needs { std.sys.Fs } fails { cicatrix.core.Error } {
+    if args.len() != 2u64 { return usage_out("dot: expected <dir>") }
+    let dir: str = args[1u64].clone()
+    if !store_present(dir)? {
+        return runtime_out("dot: no store at ${dir}")
+    }
+    let store: cicatrix.disk.Store = cicatrix.disk.Store.open(cicatrix.disk.Options { dir: dir.clone() })?
+    let loaded: cicatrix.disk.Loaded = cicatrix.disk.Store.load_all(store)?
+    ok_out("${cicatrix.obs.dot(loaded.entries)}\n")
+}
+
+// ---------------------------------------------------------------------------------------------
+// Dispatch and entry point.
+// ---------------------------------------------------------------------------------------------
+
+priv fn run_inner(args: [str]) -> Outcome needs { std.sys.Fs } fails { cicatrix.core.Error } {
+    if args.len() == 0u64 { return usage_out("missing subcommand") }
+    let cmd: str = args[0u64]
+    if cmd == "version" { return version_cmd(args) }
+    if cmd == "inspect" { return inspect_cmd(args)? }
+    if cmd == "list" { return list_cmd(args)? }
+    if cmd == "verify" { return verify_cmd(args)? }
+    if cmd == "gc" { return gc_cmd(args)? }
+    if cmd == "explain" { return explain_cmd(args)? }
+    if cmd == "dot" { return dot_cmd(args)? }
+    usage_out("unknown subcommand ${cmd}")
+}
+
+/// Runs one CLI invocation (`args` excludes argv[0]); never traps, every failure is an `Outcome`.
+pub fn cicatrix.cli.run(args: [str]) -> Outcome needs { std.sys.Fs } {
+    let out: Outcome = try {
+        cicatrix.cli.run_inner(args)?
+    } catch {
+        e => runtime_out(cicatrix.cli.render_error(e))
+    }
+    out
+}
+
 /// The `cicatrix` command line: inspect, list, verify, gc, explain, dot, version (ARCHITECTURE §11).
-pub fn main() fails { std.sys.IoError, std.Malformed } {
-    provide { std.sys.Host } {
-        std.sys.Stdio.eprintln("cicatrix: not implemented")
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio } {
+        let args: Vec<str> = std.os.args()
+        let out: Outcome = cicatrix.cli.run(args.view_of())
+        let failed: bool = false
+        let wr: Result<(), std.sys.IoError> = try std.sys.Stdio.write_out(std.bytes.of_str(out.output))
+        if wr.is_err() { failed = true }
+        if !out.diagnostics.is_empty() {
+            std.sys.Stdio.eprintln(out.diagnostics)
+        }
+        if failed && out.exit_code == EXIT_OK { return EXIT_RUNTIME }
+        out.exit_code
     }
 }

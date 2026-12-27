@@ -1,0 +1,380 @@
+namespace cicatrix.gates
+
+/// One node of the model DAG. Inputs take their value from the input map; derived nodes combine
+/// one or two earlier nodes with a pure arithmetic operator.
+pub struct ModelNodeSpec {
+    pub is_input: bool
+    pub op: u8
+    pub degree: u8
+    pub child1: u64
+    pub child2: u64
+}
+
+/// A generated DAG in topological order: every child id is strictly smaller than its parent's.
+pub struct ModelDag {
+    pub nodes: Vec<ModelNodeSpec>
+    pub inputs: Vec<u64>
+}
+
+pub const MODEL_OP_SUM: u8 = 1u8
+pub const MODEL_OP_XOR: u8 = 2u8
+pub const MODEL_OP_MIX: u8 = 3u8
+pub const MODEL_OP_SAT: u8 = 4u8
+pub const MODEL_MAX_NODES: u64 = 200u64
+const MODEL_VALUE_BOUND: u64 = 1_000_000_000u64
+
+/// The pure operator shared by the incremental engine node and the naive oracle.
+pub fn model_apply(op: u8, degree: u8, a: u64, b: u64) -> u64 {
+    let bb: u64 = if degree == 2u8 { b } else { 0u64 }
+    let aa: u64 = a % MODEL_VALUE_BOUND
+    let bb: u64 = bb % MODEL_VALUE_BOUND
+    match op {
+        MODEL_OP_SUM => (aa + bb) % MODEL_VALUE_BOUND,
+        MODEL_OP_XOR => aa ^ bb,
+        MODEL_OP_MIX => (aa * 31u64 + bb * 17u64 + 5u64) % 1_000_000_007u64,
+        MODEL_OP_SAT => ((aa % 5u64) + (bb % 5u64)) % 5u64,
+        _ => aa,
+    }
+}
+
+/// The model query name used for all derived nodes: each node is addressed by its `u64` id key.
+pub fn model_node_id() -> cicatrix.core.QueryId {
+    cicatrix.core.QueryId { name: "model_node", version: 1u32 }
+}
+
+/// The model query name used for the host-owned input values.
+pub fn model_input_id() -> cicatrix.core.QueryId {
+    cicatrix.core.QueryId { name: "model_input", version: 1u32 }
+}
+
+/// The model query name used for the immutable per-node descriptors (op, degree, children).
+pub fn model_spec_id() -> cicatrix.core.QueryId {
+    cicatrix.core.QueryId { name: "model_spec", version: 1u32 }
+}
+
+/// A deterministic seeded DAG generator: fan-in at most 2, children strictly earlier, capped at 200
+/// nodes. Node 0 is always an input so every DAG has at least one editable slot.
+pub fn model_generate(seed: u64, requested: u64) -> ModelDag {
+    let n: u64 = if requested < 2u64 { 2u64 } else if requested > MODEL_MAX_NODES { MODEL_MAX_NODES } else { requested }
+    let rng: std.rand.Rng = std.rand.seeded(seed)
+    let nodes: Vec<ModelNodeSpec> = Vec.with_capacity<ModelNodeSpec>(n)
+    let inputs: Vec<u64> = Vec.new<u64>()
+    for i in 0..n {
+        if i == 0u64 || rng.below(5u64) == 0u64 {
+            nodes.push(ModelNodeSpec { is_input: true, op: 0u8, degree: 0u8, child1: 0u64, child2: 0u64 })
+            inputs.push(i)
+        } else {
+            let degree: u8 = if i >= 2u64 && rng.below(3u64) != 0u64 { 2u8 } else { 1u8 }
+            let c1: u64 = rng.below(i)
+            let raw2: u64 = if degree == 2u8 { rng.below(i) } else { 0u64 }
+            let c2: u64 = if degree == 2u8 && raw2 == c1 { (c1 + 1u64) % i } else { raw2 }
+            let opcode: u8 = (1u64 + rng.below(4u64)).to_u8()
+            nodes.push(ModelNodeSpec { is_input: false, op: opcode, degree: degree, child1: c1, child2: c2 })
+        }
+    }
+    ModelDag { nodes: nodes, inputs: inputs }
+}
+
+/// A deterministic seeded DAG of random size in `4..=max_nodes` (max_nodes capped at 200).
+pub fn model_random_dag(seed: u64, max_nodes: u64) -> ModelDag {
+    let cap: u64 = if max_nodes < 4u64 { 4u64 } else if max_nodes > MODEL_MAX_NODES { MODEL_MAX_NODES } else { max_nodes }
+    let rng: std.rand.Rng = std.rand.seeded(seed ^ 0x9e37_79b9_7f4a_7c15u64)
+    let n: u64 = 4u64 + rng.below(cap - 3u64)
+    model_generate(seed, n)
+}
+
+/// The naive recompute oracle: evaluates every node of the DAG from scratch over the input map.
+pub fn model_oracle(dag: ModelDag, input_values: Vec<u64>) -> Vec<u64> {
+    let n: u64 = dag.nodes.len()
+    let values: Vec<u64> = Vec.filled<u64>(n, 0u64)
+    for i in 0..n {
+        let spec: ModelNodeSpec = dag.nodes[i].clone()
+        if spec.is_input {
+            values[i] = input_values[i]
+        } else {
+            let a: u64 = values[spec.child1]
+            let b: u64 = if spec.degree == 2u8 { values[spec.child2] } else { 0u64 }
+            values[i] = model_apply(spec.op, spec.degree, a, b)
+        }
+    }
+    values
+}
+
+priv fn model_child_kind(dag: ModelDag, id: u64) -> u8 {
+    let child: ModelNodeSpec = dag.nodes[id].clone()
+    if child.is_input { 0u8 } else { 1u8 }
+}
+
+/// Encodes the descriptor of derived node `i`: op, degree, child kinds and child ids (20 bytes).
+pub fn model_encode_node(dag: ModelDag, i: u64) -> Vec<u8> {
+    let spec: ModelNodeSpec = dag.nodes[i].clone()
+    let out: Vec<u8> = Vec.with_capacity<u8>(20u64)
+    out.push(spec.op)
+    out.push(spec.degree)
+    out.push(model_child_kind(dag, spec.child1))
+    if spec.degree == 2u8 {
+        out.push(model_child_kind(dag, spec.child2))
+    } else {
+        out.push(0u8)
+    }
+    let c1b: Vec<u8> = cicatrix.core.encode_u64(spec.child1)
+    let c2b: Vec<u8> = cicatrix.core.encode_u64(spec.child2)
+    out.push_bytes(c1b.view_of())
+    out.push_bytes(c2b.view_of())
+    out
+}
+
+/// True when both vectors have the same length and identical elements.
+pub fn model_same_values(a: Vec<u64>, b: Vec<u64>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn model_close_rt_val(move rt: cicatrix.engine.Runtime) -> u64 needs { std.sys.Fs } {
+    let r: Result<u64, cicatrix.core.Error> = try { Result.Ok(cicatrix.engine.Runtime.close(move rt)?) } catch { e => Result.Err(e) }
+    match r {
+        .Ok(n) => n,
+        .Err(_) => 0u64,
+    }
+}
+
+priv fn model_read_child(db: cicatrix.engine.Db, kind: u8, id: u64) -> u64 fails { cicatrix.core.Error } {
+    let qid: cicatrix.core.QueryId = if kind == 0u8 { model_input_id() } else { model_node_id() }
+    let v: cicatrix.core.Value = cicatrix.engine.Db.get_by(db, qid, cicatrix.core.Key.from_u64(id))?
+    match cicatrix.core.Value.as_u64(v) {
+        .Some(n) => n,
+        .None => fail .BadValue { query: qid, why: "model child value is not a u64" },
+    }
+}
+
+priv fn model_compute(db: cicatrix.engine.Db, key: cicatrix.core.Key) -> cicatrix.core.Value fails { cicatrix.core.Error } {
+    let own_opt: Option<u64> = cicatrix.core.decode_u64(key.bytes.view_of())
+    let own: u64 = match own_opt {
+        .Some(v) => v,
+        .None => fail .BadValue { query: model_node_id(), why: "model node key is not a u64" },
+    }
+    let desc_v: cicatrix.core.Value = cicatrix.engine.Db.get_by(db, model_spec_id(), cicatrix.core.Key.from_u64(own))?
+    let desc: Vec<u8> = desc_v.bytes.clone()
+    if desc.len() != 20u64 {
+        fail .BadValue { query: model_node_id(), why: "model descriptor has the wrong length" }
+    }
+    let op: u8 = desc[0u64]
+    let degree: u8 = desc[1u64]
+    let c1_kind: u8 = desc[2u64]
+    let c2_kind: u8 = desc[3u64]
+    let c1_opt: Option<u64> = cicatrix.core.decode_u64(desc.view_of()[4u64 .. 12u64])
+    let c2_opt: Option<u64> = cicatrix.core.decode_u64(desc.view_of()[12u64 .. 20u64])
+    let c1: u64 = match c1_opt {
+        .Some(v) => v,
+        .None => fail .BadValue { query: model_node_id(), why: "model child1 is malformed" },
+    }
+    let c2: u64 = match c2_opt {
+        .Some(v) => v,
+        .None => fail .BadValue { query: model_node_id(), why: "model child2 is malformed" },
+    }
+    let a: u64 = model_read_child(db, c1_kind, c1)?
+    let b: u64 = if degree == 2u8 { model_read_child(db, c2_kind, c2)? } else { 0u64 }
+    cicatrix.core.Value.from_u64(model_apply(op, degree, a, b))
+}
+
+/// The single derived query used for every node of the generated DAG.
+pub struct ModelDerived {}
+
+impl cicatrix.engine.Query for ModelDerived {
+    fn spec() -> cicatrix.core.Spec {
+        cicatrix.core.Spec { name: "model_node", version: 1u32, kind: .Derived, durability: .Low }
+    }
+    fn compute(db: cicatrix.engine.Db, key: cicatrix.core.Key) -> cicatrix.core.Value fails { cicatrix.core.Error } {
+        model_compute(db, key)?
+    }
+}
+
+/// Installs the descriptors of every derived node into the `model_spec` input.
+pub fn model_install(mut rt: cicatrix.engine.Runtime, dag: ModelDag) -> () fails { cicatrix.core.Error } {
+    for i in 0..dag.nodes.len() {
+        let spec: ModelNodeSpec = dag.nodes[i].clone()
+        if !spec.is_input {
+            let desc: Vec<u8> = model_encode_node(dag, i)
+            let _ = cicatrix.engine.Runtime.set(mut rt, model_spec_id(), cicatrix.core.Key.from_u64(i), cicatrix.core.Value.new(move desc))?
+        }
+    }
+}
+
+/// Declares the model queries and installs one DAG's descriptors.
+pub fn model_configure(mut rt: cicatrix.engine.Runtime, dag: ModelDag) -> () fails { cicatrix.core.Error } {
+    let _ = cicatrix.engine.Runtime.declare<ModelDerived>(mut rt)?
+    let _ = cicatrix.engine.Runtime.input(mut rt, cicatrix.core.Spec { name: "model_input", version: 1u32, kind: .Input, durability: .Low })?
+    let _ = cicatrix.engine.Runtime.input(mut rt, cicatrix.core.Spec { name: "model_spec", version: 1u32, kind: .Input, durability: .Low })?
+    model_install(mut rt, dag)?
+}
+
+/// Reads every node's incremental value from one snapshot.
+pub fn model_engine_values(snap: cicatrix.engine.Snapshot, dag: ModelDag) -> Vec<u64> fails { cicatrix.core.Error } {
+    let out: Vec<u64> = Vec.with_capacity<u64>(dag.nodes.len())
+    for i in 0..dag.nodes.len() {
+        let spec: ModelNodeSpec = dag.nodes[i].clone()
+        let qid: cicatrix.core.QueryId = if spec.is_input { model_input_id() } else { model_node_id() }
+        let v: cicatrix.core.Value = cicatrix.engine.Snapshot.get_by(snap, qid, cicatrix.core.Key.from_u64(i))?
+        match cicatrix.core.Value.as_u64(v) {
+            .Some(n) => out.push(n),
+            .None => fail .BadValue { query: qid, why: "model node value is not a u64" },
+        }
+    }
+    out
+}
+
+/// Takes one snapshot, reads every node, and closes the snapshot on both success and failure.
+priv fn model_query_snapshot(rt: cicatrix.engine.Runtime, dag: ModelDag) -> Vec<u64> fails { cicatrix.core.Error } {
+    let snap: cicatrix.engine.Snapshot = cicatrix.engine.Runtime.snapshot(rt)?
+    let res: Result<Vec<u64>, cicatrix.core.Error> = try { Result.Ok(model_engine_values(snap, dag)?) } catch { e => Result.Err(e) }
+    cicatrix.engine.Snapshot.close(move snap)
+    match res {
+        .Ok(v) => v,
+        .Err(e) => fail e,
+    }
+}
+
+/// Sets the initial value of every input node from the seeded stream.
+pub fn model_seed_inputs(mut rt: cicatrix.engine.Runtime, dag: ModelDag, seed: u64) -> Vec<u64> fails { cicatrix.core.Error } {
+    let values: Vec<u64> = Vec.filled<u64>(dag.nodes.len(), 0u64)
+    let rng: std.rand.Rng = std.rand.seeded(seed ^ 0x51ed_270b_27d4_eb2fu64)
+    for i in 0..dag.inputs.len() {
+        let id: u64 = dag.inputs[i]
+        let v: u64 = rng.below(MODEL_VALUE_BOUND)
+        values[id] = v
+        let _ = cicatrix.engine.Runtime.set(mut rt, model_input_id(), cicatrix.core.Key.from_u64(id), cicatrix.core.Value.from_u64(v))?
+    }
+    values
+}
+
+/// Runs a seeded model case against the engine: cold check, then `edits` random input edits, each
+/// snapshot compared node-by-node with the naive oracle. Returns the number of edits checked.
+pub fn model_check_case(seed: u64, nodes: u64, edits: u64, event_capacity: u64) -> u64 needs { std.sys.Fs } fails { cicatrix.core.Error } {
+    let dag: ModelDag = model_generate(seed, nodes)
+    let rt: cicatrix.engine.Runtime = cicatrix.engine.Runtime.new(cicatrix.engine.Options { event_capacity: event_capacity })?
+    let res: Result<u64, cicatrix.core.Error> = try {
+        model_configure(mut rt, dag)?
+        let values: Vec<u64> = model_seed_inputs(mut rt, dag, seed)?
+        let got0: Vec<u64> = model_query_snapshot(rt, dag)?
+        let want0: Vec<u64> = model_oracle(dag, values)
+        if !model_same_values(got0, want0) {
+            fail .BadValue { query: model_node_id(), why: "cold incremental values differ from the oracle" }
+        }
+        let rng: std.rand.Rng = std.rand.seeded(seed ^ 0x07ed_1a2b_3c4d_5e6fu64)
+        let checked: u64 = 0u64
+        for _e in 0..edits {
+            let pick: u64 = rng.below(dag.inputs.len())
+            let id: u64 = dag.inputs[pick]
+            let nv: u64 = rng.below(MODEL_VALUE_BOUND)
+            values[id] = nv
+            let _ = cicatrix.engine.Runtime.set(mut rt, model_input_id(), cicatrix.core.Key.from_u64(id), cicatrix.core.Value.from_u64(nv))?
+            let got: Vec<u64> = model_query_snapshot(rt, dag)?
+            let want: Vec<u64> = model_oracle(dag, values)
+            if !model_same_values(got, want) {
+                fail .BadValue { query: model_node_id(), why: "incremental values differ from the oracle after an edit" }
+            }
+            checked = checked + 1u64
+        }
+        Result.Ok(checked)
+    } catch { e => Result.Err(e) }
+    let _ = model_close_rt_val(move rt)
+    match res {
+        .Ok(n) => n,
+        .Err(e) => fail e,
+    }
+}
+
+/// Cold-only case used by the small model tests: returns whether every node matches the oracle.
+pub fn model_cold_case(seed: u64, nodes: u64) -> bool needs { std.sys.Fs } fails { cicatrix.core.Error } {
+    let dag: ModelDag = model_generate(seed, nodes)
+    let rt: cicatrix.engine.Runtime = cicatrix.engine.Runtime.new(cicatrix.engine.Options {})?
+    let res: Result<bool, cicatrix.core.Error> = try {
+        model_configure(mut rt, dag)?
+        let values: Vec<u64> = model_seed_inputs(mut rt, dag, seed)?
+        let got: Vec<u64> = model_query_snapshot(rt, dag)?
+        let want: Vec<u64> = model_oracle(dag, values)
+        Result.Ok(model_same_values(got, want))
+    } catch { e => Result.Err(e) }
+    let _ = model_close_rt_val(move rt)
+    match res {
+        .Ok(b) => b,
+        .Err(e) => fail e,
+    }
+}
+
+/// Replays one seeded workload and returns the rendered event log lines.
+pub fn model_event_log(seed: u64, nodes: u64, edits: u64) -> Vec<str> needs { std.sys.Fs } fails { cicatrix.core.Error } {
+    let dag: ModelDag = model_generate(seed, nodes)
+    let rt: cicatrix.engine.Runtime = cicatrix.engine.Runtime.new(cicatrix.engine.Options { event_capacity: 100000u64 })?
+    let res: Result<Vec<str>, cicatrix.core.Error> = try {
+        model_configure(mut rt, dag)?
+        let _ = model_seed_inputs(mut rt, dag, seed)?
+        let _ = model_query_snapshot(rt, dag)?
+        let rng: std.rand.Rng = std.rand.seeded(seed ^ 0x07ed_1a2b_3c4d_5e6fu64)
+        for _e in 0..edits {
+            let pick: u64 = rng.below(dag.inputs.len())
+            let id: u64 = dag.inputs[pick]
+            let nv: u64 = rng.below(MODEL_VALUE_BOUND)
+            let _ = cicatrix.engine.Runtime.set(mut rt, model_input_id(), cicatrix.core.Key.from_u64(id), cicatrix.core.Value.from_u64(nv))?
+            let _ = model_query_snapshot(rt, dag)?
+        }
+        let events: Vec<cicatrix.obs.Event> = cicatrix.engine.Runtime.events(rt)
+        let lines: Vec<str> = Vec.with_capacity<str>(events.len())
+        for ev in events {
+            lines.push(cicatrix.obs.render_event(ev))
+        }
+        Result.Ok(lines)
+    } catch { e => Result.Err(e) }
+    let _ = model_close_rt_val(move rt)
+    match res {
+        .Ok(lines) => lines,
+        .Err(e) => fail e,
+    }
+}
+
+/// A tiny fixed DAG whose top nodes saturate, used by the determinism workload to exercise the
+/// cutoff and validation event paths.
+pub fn model_fixed_dag() -> ModelDag {
+    let nodes: Vec<ModelNodeSpec> = Vec.new<ModelNodeSpec>()
+    nodes.push(ModelNodeSpec { is_input: true, op: 0u8, degree: 0u8, child1: 0u64, child2: 0u64 })
+    nodes.push(ModelNodeSpec { is_input: true, op: 0u8, degree: 0u8, child1: 0u64, child2: 0u64 })
+    nodes.push(ModelNodeSpec { is_input: false, op: MODEL_OP_SAT, degree: 1u8, child1: 0u64, child2: 0u64 })
+    nodes.push(ModelNodeSpec { is_input: false, op: MODEL_OP_SUM, degree: 2u8, child1: 2u64, child2: 1u64 })
+    nodes.push(ModelNodeSpec { is_input: false, op: MODEL_OP_SAT, degree: 1u8, child1: 3u64, child2: 0u64 })
+    let inputs: Vec<u64> = Vec.new<u64>()
+    inputs.push(0u64)
+    inputs.push(1u64)
+    ModelDag { nodes: nodes, inputs: inputs }
+}
+
+/// Replays the fixed cutoff workload and returns its rendered event log lines.
+pub fn model_cutoff_log(seed: u64) -> Vec<str> needs { std.sys.Fs } fails { cicatrix.core.Error } {
+    let dag: ModelDag = model_fixed_dag()
+    let rt: cicatrix.engine.Runtime = cicatrix.engine.Runtime.new(cicatrix.engine.Options { event_capacity: 100000u64 })?
+    let res: Result<Vec<str>, cicatrix.core.Error> = try {
+        model_configure(mut rt, dag)?
+        let _ = cicatrix.engine.Runtime.set(mut rt, model_input_id(), cicatrix.core.Key.from_u64(0u64), cicatrix.core.Value.from_u64(0u64))?
+        let _ = cicatrix.engine.Runtime.set(mut rt, model_input_id(), cicatrix.core.Key.from_u64(1u64), cicatrix.core.Value.from_u64(0u64))?
+        let _ = model_query_snapshot(rt, dag)?
+        let _ = cicatrix.engine.Runtime.set(mut rt, model_input_id(), cicatrix.core.Key.from_u64(0u64), cicatrix.core.Value.from_u64(5u64))?
+        let _ = model_query_snapshot(rt, dag)?
+        let rng: std.rand.Rng = std.rand.seeded(seed)
+        let v1: u64 = rng.below(MODEL_VALUE_BOUND)
+        let _ = cicatrix.engine.Runtime.set(mut rt, model_input_id(), cicatrix.core.Key.from_u64(1u64), cicatrix.core.Value.from_u64(v1))?
+        let _ = model_query_snapshot(rt, dag)?
+        let events: Vec<cicatrix.obs.Event> = cicatrix.engine.Runtime.events(rt)
+        let lines: Vec<str> = Vec.with_capacity<str>(events.len())
+        for ev in events {
+            lines.push(cicatrix.obs.render_event(ev))
+        }
+        Result.Ok(lines)
+    } catch { e => Result.Err(e) }
+    let _ = model_close_rt_val(move rt)
+    match res {
+        .Ok(lines) => lines,
+        .Err(e) => fail e,
+    }
+}
