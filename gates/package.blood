@@ -10,7 +10,8 @@ Package {
         Dep { name: "cicatrix.obs" },
         Dep { name: "cicatrix.cli", caps: [.Fs, .Env, .Stdio] },
         Dep { name: "cicatrix.bench", caps: [.Fs] },
-        Dep { name: "cicatrix.examples", caps: [.Fs] }
+        Dep { name: "cicatrix.examples", caps: [.Fs] },
+        Dep { name: "thrombin", source: .Git { url: "https://github.com/elcoosp/thrombin", tag: "v0.1.0", path: "thrombin" } }
     ]
     caps: [.Fs]
     test_caps: [.Clock, .Env, .Fs, .Scheduler, .Stdio]

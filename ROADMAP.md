@@ -37,7 +37,7 @@ rows:
   - id: R23 status: done  gate: none  deps: [R21, R22]            est_agent_days: 0.2  lane: skeleton
   - id: R24 status: todo  gate: G24 deps: [R23]                   est_agent_days: 1    lane: timing2
   - id: R25 status: todo  gate: G25 deps: [R23]                   est_agent_days: 2    lane: fuzz
-  - id: R26 status: todo  gate: G26 deps: [R23]                   est_agent_days: 1.5  lane: thrombin
+  - id: R26 status: gated gate: G26 deps: [R23]                   est_agent_days: 1.5  lane: thrombin
   - id: R27 status: todo  gate: G27 deps: [R23]                   est_agent_days: 2    lane: interop
 ```
 

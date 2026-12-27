@@ -1,0 +1,114 @@
+namespace cicatrix.gates
+
+// ---------------------------------------------------------------------------------------------
+// Gate G26 (R26: thrombin diagnostics for cicatrix errors).
+// Every `cicatrix.core.Error` variant carries a stable code, help text and severity, and the CLI
+// renders failures through thrombin's handler instead of ad-hoc lines.
+// ---------------------------------------------------------------------------------------------
+
+priv fn q26(name: str) -> cicatrix.core.QueryId {
+    cicatrix.core.QueryId { name: name.clone(), version: 1u32 }
+}
+
+priv fn all_errors26() -> Vec<cicatrix.core.Error> {
+    let out: Vec<cicatrix.core.Error> = Vec.new<cicatrix.core.Error>()
+    let path: Vec<cicatrix.core.QueryId> = Vec.new<cicatrix.core.QueryId>()
+    path.push(q26("a"))
+    path.push(q26("b"))
+    out.push(.Cycle { path: path })
+    out.push(.Cancelled)
+    out.push(.MissingInput { query: q26("q"), key: cicatrix.core.fingerprint_str("k") })
+    out.push(.UnknownQuery { query: q26("q") })
+    out.push(.DuplicateQuery { query: q26("q") })
+    out.push(.BadValue { query: q26("q"), why: "nope" })
+    out.push(.Corrupt { at: 12u64, why: "bad checksum" })
+    out.push(.Io { why: "permission denied" })
+    out.push(.Full { cap: 64u64 })
+    out.push(.Format { found: 2u32, want: 1u32 })
+    out.push(.Unimplemented)
+    out
+}
+
+priv fn expected_codes26() -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    out.push("CIC-001")
+    out.push("CIC-002")
+    out.push("CIC-003")
+    out.push("CIC-004")
+    out.push("CIC-005")
+    out.push("CIC-006")
+    out.push("CIC-007")
+    out.push("CIC-008")
+    out.push("CIC-009")
+    out.push("CIC-010")
+    out.push("CIC-011")
+    out
+}
+
+priv fn expected_severities26() -> Vec<thrombin.Severity> {
+    let out: Vec<thrombin.Severity> = Vec.new<thrombin.Severity>()
+    out.push(thrombin.Severity.Warning)
+    out.push(thrombin.Severity.Info)
+    out.push(thrombin.Severity.Warning)
+    out.push(thrombin.Severity.Error)
+    out.push(thrombin.Severity.Error)
+    out.push(thrombin.Severity.Error)
+    out.push(thrombin.Severity.Critical)
+    out.push(thrombin.Severity.Error)
+    out.push(thrombin.Severity.Warning)
+    out.push(thrombin.Severity.Critical)
+    out.push(thrombin.Severity.Error)
+    out
+}
+
+test "gate G26: every Error variant carries its stable code, help text and severity" {
+    let errors: Vec<cicatrix.core.Error> = all_errors26()
+    let codes: Vec<str> = expected_codes26()
+    let severities: Vec<thrombin.Severity> = expected_severities26()
+    assert errors.len() == 11u64
+    assert codes.len() == errors.len()
+    assert severities.len() == errors.len()
+    let i: u64 = 0u64
+    while i < errors.len() {
+        let e: cicatrix.core.Error = errors[i].clone()
+        assert cicatrix.core.Error.code(e) == codes[i]
+        assert !cicatrix.core.Error.help(e).is_empty()
+        assert cicatrix.core.Error.severity(e) == severities[i]
+        i = i + 1u64
+    }
+}
+
+test "gate G26: codes are unique and follow the CIC-NNN scheme" {
+    let errors: Vec<cicatrix.core.Error> = all_errors26()
+    assert errors.len() == 11u64
+    let i: u64 = 0u64
+    while i < errors.len() {
+        let code: str = cicatrix.core.Error.code(errors[i].clone())
+        assert code.starts_with("CIC-")
+        assert code.len() == 7u64
+        let j: u64 = i + 1u64
+        while j < errors.len() {
+            assert code != cicatrix.core.Error.code(errors[j].clone())
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+}
+
+test "gate G26: the CLI renders a representative error through the thrombin handler" {
+    let rendered: str = cicatrix.cli.render_error(.Corrupt { at: 12u64, why: "bad checksum" })
+    assert rendered.starts_with("critical[CIC-007]: ")
+    assert rendered.contains("corrupt record at 12: bad checksum")
+    assert rendered.contains("help: ")
+    assert rendered.contains("cicatrix verify")
+}
+
+test "gate G26: a CLI runtime failure renders through thrombin with exit 1" {
+    provide { std.sys.MemFs } {
+        let out: cicatrix.cli.Outcome = cicatrix.cli.run(["list", "/g26-missing"])
+        assert out.exit_code == 1u8
+        assert out.output == ""
+        assert out.diagnostics.contains("error[CIC-008]: ")
+        assert out.diagnostics.contains("help: ")
+    }
+}
