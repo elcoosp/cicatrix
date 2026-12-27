@@ -44,17 +44,22 @@ pub fn cicatrix.memo.Table.contains(t: Table, slot: cicatrix.core.Slot) -> bool 
 
 pub fn cicatrix.memo.Table.peek(t: Table, slot: cicatrix.core.Slot) -> Option<Entry> { t.entries.lookup(slot) }
 
+/// Borrows one entry in place. The view is valid only while the table is unmodified.
+pub fn cicatrix.memo.Table.peek_view(t: Table, slot: cicatrix.core.Slot) -> Option<view Entry> {
+    t.entries.get_view(slot)
+}
+
 pub fn cicatrix.memo.Table.put(mut t: Table, move e: Entry) {
     let slot: cicatrix.core.Slot = cicatrix.memo.Entry.slot(e)
     t.entries.insert(move slot, move e)
 }
 
 pub fn cicatrix.memo.Table.take(mut t: Table, slot: cicatrix.core.Slot) -> Option<Entry> {
-    t.entries.shift_remove(slot)
+    t.entries.remove(slot)
 }
 
 pub fn cicatrix.memo.Table.drop(mut t: Table, slot: cicatrix.core.Slot) -> bool {
-    match t.entries.shift_remove(slot) {
+    match t.entries.remove(slot) {
         .Some(_) => true,
         .None => false,
     }
