@@ -1,0 +1,43 @@
+# Changelog
+
+All notable changes to cicatrix. Versions follow the versions of the workspace packages; the
+`0.1.0` line is the first public cut.
+
+## [0.1.0] — 2026-12-28
+
+First release: the full engine described in [ARCHITECTURE.md](ARCHITECTURE.md), 27 gates green.
+
+### Added
+
+- **Core** (`cicatrix.core`): `Fingerprint` (BLAKE3), `Stamp`, `QueryId`, `Slot`, `Dep`,
+  `Durability`, `Spec`, `Key`, `Value`, the `Error` taxonomy, and the `u64` codec.
+- **Memo table** (`cicatrix.memo`): `Entry`, the `MemoTable` with eviction by
+  (durability, changed_at, slot) order, and the red-green validation predicates.
+- **Dependency graph** (`cicatrix.graph`): reverse edges, cycle detection with a path, top-down and
+  bottom-up reachability.
+- **Engine** (`cicatrix.engine`): `Runtime` (inputs, `declare`, `set`, `snapshot`, durable flush and
+  restore, eviction), `Snapshot` and `SharedSnapshot` queries, per-call cancellation token,
+  single-flight verification, early cutoff, and the event ring with counters.
+- **Observability** (`cicatrix.obs`): `explain`, `stats`, `trace` and `dot` renderings, with a stable
+  iteration order.
+- **Disk** (`cicatrix.disk`): the CIC1 record codec (checksummed, format-versioned, fail-closed
+  decode), the sharded directory store, the packed `CICX` restore index, gc, a cross-process store
+  lock with stale reclaim, and a 64 MiB cap on any one record.
+- **CLI** (`cicatrix`): `explain`, `stats`, `trace`, `dot`, `verify`, `gc`, `version`.
+- **Benchmarks** (`bench`): B1 warm hit (215 ns/hit, 1 allocation), B2 chain, B3 diamond early cutoff,
+  B4 100k-node edit (100 executions, 99.9 % hits), B5 parallel speedup (3.7×), B6 restore (24 ms),
+  B7 cycle detection (69 µs) — budgets in `slo.toml`.
+- **Fuzzing**: record/codec, invalidation-model, equivalence, stress and edge corpora through coag
+  v0.1.0, ratcheted by `ledger/cicatrix.jsonl` (gate G25).
+- **Diagnostics**: errors implement `@derive(thrombin.Error)` and render through thrombin (gate G26).
+- **Adapter**: `pkg/clot.cicatrix` in the `clot` repository consumes the engine (R27).
+- **Docs**: `README.md`, `docs/guide.md`, `docs/STATUS.md`, `docs/CLAIMS.md`,
+  `docs/threat-model.md`, `SECURITY.md`, seven ADRs under `docs/decisions/`.
+
+### Security
+
+- Added `cicatrix.disk.MAX_RECORD_BYTES`: a record above 64 MiB is classified `.Corrupt` before any
+  hash or parse (see [docs/threat-model.md](docs/threat-model.md) §5).
+- Threat model and adversarial-corpus audit published.
+
+[0.1.0]: https://github.com/elcoosp/cicatrix/releases/tag/v0.1.0

@@ -9,7 +9,7 @@
     <a href="cicatrix.blood"><img src="https://img.shields.io/badge/version-0.1.0-blue?style=flat-square" alt="Version 0.1.0"/></a>
     <a href="LICENSE-MIT"><img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue?style=flat-square" alt="License: MIT OR Apache-2.0"/></a>
     <a href="workspace.blood"><img src="https://img.shields.io/badge/blood-0.0.25-B3122E?style=flat-square" alt="Blood toolchain 0.0.25"/></a>
-    <a href="docs/STATUS.md"><img src="https://img.shields.io/badge/tests-310%20passing-brightgreen?style=flat-square" alt="Tests passing"/></a>
+    <a href="docs/STATUS.md"><img src="https://img.shields.io/badge/tests-311%20passing-brightgreen?style=flat-square" alt="Tests passing"/></a>
     <a href="docs/CLAIMS.md"><img src="https://img.shields.io/badge/unsafe-0-brightgreen?style=flat-square" alt="Zero unsafe"/></a>
     <a href="ROADMAP.md"><img src="https://img.shields.io/badge/gates-27-B3122E?style=flat-square" alt="27 gates"/></a>
   </p>
@@ -218,8 +218,10 @@ the seed-2035 regression is pinned in `gates/g25.blood`.
 ## Status
 
 > [!NOTE]
-> v0.1, pre-release. Every row R0–R20 of the [roadmap](ROADMAP.md) is implemented and gated, and gates
-> G0–G22 are green on `main` under Blood v0.0.25 (`blood check` clean). macOS arm64 is the measured host.
+> v0.1, pre-release. Every row R0–R27 of the [roadmap](ROADMAP.md) is implemented and gated, and all
+> 27 gates (311 tests) are green on `main` under Blood v0.0.25 (`blood check` clean). macOS arm64 is
+> the measured host. Per-gate detail in [docs/STATUS.md](docs/STATUS.md), proofs in
+> [docs/CLAIMS.md](docs/CLAIMS.md).
 
 Known limits: the event ring keeps only the last `event_capacity` events, and no per-query allocation
 budget is accounted for inside the engine (the B1 `@budget` probe is the only allocation gate).
@@ -230,4 +232,6 @@ budget is accounted for inside the engine (the B1 `@budget` probe is the only al
 - [ARCHITECTURE.md](ARCHITECTURE.md) — model, invariants, frozen API, CIC1 format
 - [ROADMAP.md](ROADMAP.md) — rows, lanes, gates and evidence
 - [examples/README.md](examples/README.md) — the miniature compiler pipeline, edit by edit
+- [CHANGELOG.md](CHANGELOG.md) — what shipped in 0.1.0
+- [SECURITY.md](SECURITY.md) and [docs/threat-model.md](docs/threat-model.md) — reporting, assets, parsers, accepted risks
 - [AGENTS.md](AGENTS.md) — the rules every lane follows

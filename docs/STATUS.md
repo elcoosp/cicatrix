@@ -6,7 +6,7 @@ Head of `main` at the time of writing: see the repo history. Blood toolchain: **
 
 ## Tests
 
-**310 `test` blocks** in `gates/` (all titled `gate G<n>: …`), run with `blood test`:
+**311 `test` blocks** in `gates/` (all titled `gate G<n>: …`), run with `blood test`:
 
 | Gate | Tests | What |
 |---|---:|---|
@@ -26,7 +26,7 @@ Head of `main` at the time of writing: see the repo history. Blood toolchain: **
 | G13 | 6 | performance pass: B1, B4, B5, B6, B7 (`--release`) |
 | G14 | 36 | adversarial invariants I1–I14, deep chains, cycles, eviction, restore |
 | G15 | 8 | docs reconciled with `slo.toml`, ADR index, frozen API |
-| G16 | 19 | disk hardening: record fuzzing, store invariants, gc determinism |
+| G16 | 20 | disk hardening: record fuzzing, store invariants, gc determinism |
 | G17 | 4 | timing stability: B1, B5, B7 best-pass re-runs (`--release`) |
 | G18 | 4 | shard co-location: B1, B5, B6 medians + SharedSnapshot regression |
 | G19 | 15 | concurrency stress (20 fibers, cancel, eviction), cyclic-DAG fuzzing |
@@ -37,7 +37,8 @@ Head of `main` at the time of writing: see the repo history. Blood toolchain: **
 | G25 | 7 | coag fuzz targets (equivalence, invalidation, stress) + ledger ratchet |
 | G26 | 4 | thrombin diagnostics (`@derive(thrombin.Error)`, CLI renderer) |
 
-(27 gates: G23 was folded into R23 docs sync and has no test file.)
+(Gate files: G0–G22 and G24–G26 locally; G27 lives with the adapter in the `clot` repository, so the
+badge counts 27 gates. G23 was a docs-sync row and has no gate file.)
 
 Timing gates (G10, G13, G17, G18, G20, G24) are release-only and calibrated on the arm64 Mac mini
 development host:

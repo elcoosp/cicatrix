@@ -123,7 +123,7 @@ helper stops and records the gap in its evidence file under `## Upstream gaps`.
 Workspace, facade constants, every package manifest, the frozen signatures with stub bodies, `gates/g0.blood`.
 Gate G0: `blood test -k 'gate G0'` green (3 tests).
 
-### R1 — core types and the memo table · lane `core` · gate G1
+### R1 — core types and the memo table · lane `core` · **done**
 
 Owns `core/`, `memo/`.
 
@@ -145,7 +145,7 @@ does not touch the table); `oldest` order over a mixed `Low`/`High` fixture; `ev
 `evict(cap >= len)` drops nothing.
 Numeric: `evict` on a 100-entry table with `cap = 40` returns `60`.
 
-### R2 — dependency graph and cycle detection · lane `core` · gate G2
+### R2 — dependency graph and cycle detection · lane `core` · **done**
 
 Owns `graph/`.
 
@@ -159,7 +159,7 @@ Owns `graph/`.
 `[q, q]`; depth after a failed `enter` unchanged; 200 nested `enter`/`leave` round-trip; `decide` truth
 table; `first_changed` returns the first moved dep; `stale_deps` keeps order; `dep_changed` is strict `>`.
 
-### R3 — engine: fetch, validate, execute, early cutoff · lane `engine` · gate G3
+### R3 — engine: fetch, validate, execute, early cutoff · lane `engine` · **done**
 
 Owns `engine/` (first pass: single-threaded correctness).
 
@@ -182,7 +182,7 @@ an edit; cycle → `Error.Cycle` with the exact path; `MissingInput`; `UnknownQu
 `BadValue`; a snapshot taken before a `set` still returns the old value; `Runtime.revision` moves by 1 per
 effective write.
 
-### R4 — engine: events, stats, explain · lane `engine` · gate G4
+### R4 — engine: events, stats, explain · lane `engine` · **done**
 
 Owns `engine/` (second pass) + `obs` consumption.
 
@@ -197,7 +197,7 @@ reason `.Input` / `.Computed` / `.Cached` / `.Missing`; `explain` deps report `c
 Note: R4 needs `obs.render_*` only to be *called*; type-correct stubs are enough to compile, the rendering
 tests belong to G8.
 
-### R5 — snapshots across fibers: single flight and cancellation · lane `engine` · gate G5
+### R5 — snapshots across fibers: single flight and cancellation · lane `engine` · **done**
 
 Owns `engine/` (third pass).
 
@@ -213,7 +213,7 @@ Owns `engine/` (third pass).
 entry; cancelled snapshot cannot be revived by `Runtime.set`; snapshot pinned to its revision while a
 later snapshot sees the edit.
 
-### R6 — disk: CIC1 record codec and the store · lane `disk` · gate G6
+### R6 — disk: CIC1 record codec and the store · lane `disk` · **done**
 
 Owns `disk/`.
 
@@ -230,7 +230,7 @@ truncate at every length < record → `.None`; append 1 byte → `.None`; format
 `corrupt`; `put`/`get`/`remove` round-trip; `load_all` counts; `verify` clean then with one corrupted file;
 `gc(max_entries)` removes exactly the lowest-priority entries; manifest epoch reads back after reopen.
 
-### R7 — durable runtime: restore, flush, eviction · lane `engine` · gate G7
+### R7 — durable runtime: restore, flush, eviction · lane `engine` · **done**
 
 Owns `engine/` (fourth pass). `engine/package.blood` already depends on `cicatrix.disk` (caps `.Fs`).
 
@@ -246,7 +246,7 @@ of a cold run on an unchanged 1k graph; edit one input between runs → only the
 `Restored` event counts; `max_entries = 50` after a 100-entry run leaves 50 entries; `close` twice is an
 error or a no-op, never a trap; memory-only runtime `flush` returns 0.
 
-### R8 — observability rendering · lane `obs` · gate G8
+### R8 — observability rendering · lane `obs` · **done**
 
 Owns `obs/`.
 
@@ -260,7 +260,7 @@ Owns `obs/`.
 stats render 10 lines in order; trace render round-trips its reason and 2 deps; dot has `digraph cicatrix`,
 N node lines, M edge lines; hex rendering is lowercase and 8 chars; an empty table renders an empty graph.
 
-### R9 — the `cicatrix` CLI · lane `cli` · gate G9
+### R9 — the `cicatrix` CLI · lane `cli` · **done**
 
 Owns `cli/`. Reads the store only (no `Runtime`).
 
@@ -273,7 +273,7 @@ Owns `cli/`. Reads the store only (no `Runtime`).
 stdout lines; `version` line; `inspect` on a missing dir prints `empty`; `verify` exit codes 0 and 3;
 `gc --dry-run` does not modify the store; unknown subcommand → exit 2.
 
-### R10 — benchmarks and SLO gates · lane `bench` · gate G10
+### R10 — benchmarks and SLO gates · lane `bench` · **done**
 
 Owns `bench/`, `slo.toml`, `evidence/G10.md`.
 
@@ -286,7 +286,7 @@ Owns `bench/`, `slo.toml`, `evidence/G10.md`.
 targets hold exactly (B3 executions ≤ 8 and cutoff ≥ 1; B4 executions ≤ 0.5% cold; B6 executions ≤ 1%;
 B7 cycle ≤ 5 µs); `slo.toml` values parsed and reported.
 
-### R11 — worked example: a miniature compiler pipeline · lane `examples` · gate G11
+### R11 — worked example: a miniature compiler pipeline · lane `examples` · **done**
 
 Owns `examples/`.
 
@@ -299,7 +299,7 @@ Owns `examples/`.
 edit produces a cutoff and ≤ 2 executions; the token edit recomputes the chain and no `doc` execution; the
 example's claimed numbers match the measured event counts.
 
-### R12 — model oracle, determinism, record fuzzing · lane `tests` · gate G12
+### R12 — model oracle, determinism, record fuzzing · lane `tests` · **done**
 
 Owns `gates/model.blood`, `gates/g12.blood`.
 
@@ -314,7 +314,7 @@ Owns `gates/model.blood`, `gates/g12.blood`.
 holds for both engines; fuzz loop over 2,000 random buffers holds; M6 grep holds (no `fail .Unimplemented`
 outside the enum).
 
-### R13 — performance pass · lane `perf` · gate G13
+### R13 — performance pass · lane `perf` · **done**
 
 Closes the four R10 shortfalls without moving a threshold silently: every contract change goes through
 `docs/decisions/ADR-NNN-*.md` first, and gates G1–G12 stay green.
@@ -332,7 +332,7 @@ Closes the four R10 shortfalls without moving a threshold silently: every contra
 Gate G13: `blood test -k 'gate G13'` re-runs B1, B4, B5, B6, B7 with the SLO thresholds of `slo.toml` and
 asserts every one; `blood test` still passes G0–G12.
 
-### R14 — hardening: adversarial edge cases and invariants · lane `hardening` · gate G14
+### R14 — hardening: adversarial edge cases and invariants · lane `hardening` · **done**
 
 Adversarial gate over the shipped engine, derived from the invariants I1–I14 in ARCHITECTURE §3:
 interleaved `set`/snapshot/snapshot-validation at stale revisions; chains 1,000 deep; empty keys, empty
@@ -344,7 +344,7 @@ duplicate edges; unicode query names. Fix every defect found in `engine/`, `memo
 Gate G14: `blood test -k 'gate G14'` ≥ 30 tests, one per invariant or edge case, every one green, and
 `blood test` (full suite) still green.
 
-### R15 — docs reconciliation and guide · lane `docs` · gate G15
+### R15 — docs reconciliation and guide · lane `docs` · **done**
 
 ARCHITECTURE §12 and the README table must match `slo.toml` and ADR-001..004; add `docs/guide.md` (how to
 use the engine: a worked host query graph, snapshot loop, durable runtime, CLI tour, explain) checked
@@ -355,7 +355,7 @@ Gate G15: `blood test -k 'gate G15'` reads `slo.toml`, README and ARCHITECTURE.m
 number appears consistently in the three places, the ADR index lists every ADR file, and every frozen
 symbol of ARCHITECTURE §5 is present in the tree.
 
-### R16 — disk hardening: record fuzzing and store invariants · lane `disk-hardening` · gate G16
+### R16 — disk hardening: record fuzzing and store invariants · lane `disk-hardening` · **done**
 
 Property and adversarial tests over `disk/`: random-byte records never trap; every prefix of a valid
 record is rejected; `decode(encode(e)) == e` over generated entries (0–64 deps, 0–4 KiB values, all three
@@ -365,7 +365,7 @@ handles; manifest epoch transitions. Fix defects found in `disk/` in this lane.
 
 Gate G16: `blood test -k 'gate G16'` ≥ 15 tests, all green, plus `blood check`.
 
-### R17 — timing gate stability · lane `timing` · gate G17
+### R17 — timing gate stability · lane `timing` · **done**
 
 B1 (300 ns), B5 (2.5×) and B7 (300 µs) flake when the host is loaded (observed: B7 and B5 fail on one run,
 pass on the next of the same commit; B1 measured 302–312 ns under load).
@@ -378,7 +378,7 @@ pass on the next of the same commit; B1 measured 302–312 ns under load).
 
 Gate G17: `blood test -k 'gate G17' --release` green, and three consecutive `gate G10`/`gate G13` runs pass.
 
-### R18 — perf follow-up: one shard per cell · lane `perf2` · gate G18
+### R18 — perf follow-up: one shard per cell · lane `perf2` · **done**
 
 Close the ADR-004 residual: the index and the table live in different shards, so one operation grabs
 several shard locks (B5 ~3.1× against 2.5× today; B1 257 ns; B6 218 ms). Co-locate the cell index and
@@ -387,7 +387,7 @@ gate green. Targets: B5 ≥ 3.5× median, B1 ≤ 220 ns, B6 ≤ 150 ms. Any thre
 
 Gate G18: `blood test -k 'gate G18' --release` re-runs B1, B5, B6 and asserts the new measured medians.
 
-### R19 — concurrency stress and engine fuzzing · lane `stress` · gate G19
+### R19 — concurrency stress and engine fuzzing · lane `stress` · **done**
 
 Attack the engine from the outside: 20 fibers mixing `Runtime.set`, snapshots, `cancel`, eviction caps and
 restores over a shared seeded DAG, then compare every answer to the naive oracle; random DAGs that contain
@@ -397,7 +397,7 @@ reproducer to the captain).
 
 Gate G19: `blood test -k 'gate G19'` ≥ 12 tests; any failure is reported with a minimal reproducer.
 
-### R20 — packed restore index: close R18's B6 target · lane `restore` · gate G20
+### R20 — packed restore index: close R18's B6 target · lane `restore` · **done**
 
 R18 is blocked on the stretch target B6 restore ≤ 150 ms (measured 225 ms: 10 000 synchronous
 `Fs.read` calls plus directory listing). Close it without changing a frozen signature and without breaking
@@ -415,7 +415,7 @@ Gate G20: `blood test -k 'gate G20' --release` asserts B6 restore ≤ 150 ms, `R
 without an index still restores, and a corrupted index falls back safely. If the target is missed, record
 the measured number and leave R18/R20 blocked instead of touching `slo.toml`.
 
-### R21 — per-call cancellation token · lane `cancel` · gate G21
+### R21 — per-call cancellation token · lane `cancel` · **done**
 
 ARCHITECTURE §14 deferred item: cancellation today is snapshot-level only. Add an ADDITIVE per-call
 cancellation handle (e.g. `cicatrix.engine.Token` created by `Runtime.token()`, or a `std.tasks.CancelToken`
@@ -427,7 +427,7 @@ bridge) so a host can abort one query call and everything it triggers:
 - `gates/g21.blood`: cancel before the call, cancel from another fiber mid-chain, reuse after cancel,
   snapshot-level `Runtime.cancel` still works.
 
-### R22 — cross-process store lock · lane `lock` · gate G22
+### R22 — cross-process store lock · lane `lock` · **done**
 
 ARCHITECTURE §14 deferred item: two runtimes opening the same store directory today can corrupt the
 index. Add a lock file (`<dir>/lock`, atomic create, owner epoch recorded) taken by `Store.open`, released
@@ -440,11 +440,11 @@ on close, with stale-lock recovery (a lock whose epoch is older than the manifes
   holds the lock;
 - `gates/g22.blood` covers lock, contention, stale reclaim, release, and the CLI read path.
 
-### R23 — deferred-list sync · lane `skeleton`
+### R23 — deferred-list sync · lane `skeleton` · **done**
 
 ARCHITECTURE §14 and the README "Known limits" drop what R20–R22 shipped.
 
-### R24 — timing estimator that survives host contention · lane `timing2` · gate G24
+### R24 — timing estimator that survives host contention · lane `timing2` · **done**
 
 The timing gates still flake when the shared host is busy (G17/G18 lost one of four tests in a
 loaded run; G20's restore test can exceed the 30 s per-test default); the median of 5 runs is biased by
@@ -461,7 +461,7 @@ any contended pass. Make the gate read a contention-insensitive estimator:
 
 Gate G24: `blood test -k 'gate G24' --release` green three times in a row, including under load.
 
-### R25 — coag dogfooding: real fuzz targets, CI gate, reference ledger · lane `fuzz` · gate G25
+### R25 — coag dogfooding: real fuzz targets, CI gate, reference ledger · lane `fuzz` · **done**
 
 Add Louis's fuzzing stack as a **GitHub** dependency pinned to a coag commit SHA (never a local path):
 `coag.campaign`, `coag.corpus`, `coag.cov`, `coag.fit`, `coag.gram`, `coag.report`, `coag.sched` from
@@ -481,7 +481,7 @@ results). Any coag defect (packaging friction, a witness that does not replay, m
 reported precisely (command, seed, expected vs got) on the COAG-1 thread and/or an issue on
 `elcoosp/coag` — never patched inside coag.
 
-### R26 — thrombin diagnostics for cicatrix errors · lane `thrombin` · gate G26
+### R26 — thrombin diagnostics for cicatrix errors · lane `thrombin` · **done**
 
 Adopt `thrombin` (GitHub pinned dep, `v0.1.0`) for cicatrix errors:
 
@@ -491,7 +491,7 @@ Adopt `thrombin` (GitHub pinned dep, `v0.1.0`) for cicatrix errors:
 - `gates/g26.blood` asserts the codes/help are populated for every variant and the CLI still exits with the
   documented codes (G9 stays green).
 
-### R27 — cicatrix consumed by clot: memoised migration diffs · lane `interop` · gate G27
+### R27 — cicatrix consumed by clot: memoised migration diffs · lane `interop` · **done**
 
 Inter-library dogfood: `clot`'s migration planner computed as cicatrix queries so an edit to one entity
 recomputes only the affected diff. `adapters/clot/` (workspace member) takes clot as a pinned GitHub dep,
