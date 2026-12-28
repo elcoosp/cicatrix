@@ -1,9 +1,4 @@
-namespace cicatrix
-
-/// The facade holds no logic: each type and entry point lives in its own package
-/// (`cicatrix.core`, `cicatrix.memo`, `cicatrix.graph`, `cicatrix.engine`, `cicatrix.disk`,
-/// `cicatrix.obs`, `cicatrix.cli`, `cicatrix.bench`).
-pub const cicatrix.VERSION: str = "0.1.0"
-
-/// The durable store format version written into every CIC1 record header.
-pub const cicatrix.FORMAT: u32 = 1u32
+// The workspace root package: no items of its own, it carries the entry point declaration so the
+// CLI `main` may still wire the host layers (a member's `main` can only provide them when it is
+// the root `entry`). The public constants live in `cicatrix.core` (`core/facade.blood`), same
+// `cicatrix` namespace, so `cicatrix.VERSION` and `cicatrix.FORMAT` are unchanged for consumers.

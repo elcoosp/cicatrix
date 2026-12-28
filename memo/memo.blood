@@ -12,6 +12,7 @@ pub struct Entry {
     pub durability: cicatrix.core.Durability
     pub executions: u32
     pub dirty: bool
+    pub inputs_bloom: [u64; 4] = [0u64; 4]
 }
 
 /// The in-memory memo table: at most one entry per `(query, key)`.
@@ -28,6 +29,7 @@ pub fn cicatrix.memo.Entry.new(
     Entry {
         query: query, key: key, value: value, value_fp: fp, changed_at: at, verified_at: at,
         deps: Vec.new<cicatrix.core.Dep>(), durability: .Low, executions: 1u32, dirty: true,
+        inputs_bloom: [u64.MAX, u64.MAX, u64.MAX, u64.MAX],
     }
 }
 

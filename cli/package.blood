@@ -3,7 +3,6 @@ Package {
     version: "0.1.0"
     entry: "cicatrix.cli.main"
     deps: [
-        Dep { name: "cicatrix", caps: [.Fs] },
         Dep { name: "cicatrix.core" },
         Dep { name: "cicatrix.memo" },
         Dep { name: "cicatrix.disk", caps: [.Fs] },

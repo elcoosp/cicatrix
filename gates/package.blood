@@ -2,7 +2,6 @@ Package {
     name: "cicatrix.gates"
     version: "0.1.0"
     deps: [
-        Dep { name: "cicatrix", caps: [.Fs] },
         Dep { name: "cicatrix.core" },
         Dep { name: "cicatrix.memo" },
         Dep { name: "cicatrix.graph" },

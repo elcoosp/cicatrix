@@ -188,6 +188,7 @@ Budgets derived from measurement are recorded as ADRs in [docs/decisions/](docs/
 - [ADR-005-b1-hit-budget.md](docs/decisions/ADR-005-b1-hit-budget.md) — B1 warm-hit budget set at 400 ns.
 - [ADR-006-store-lock.md](docs/decisions/ADR-006-store-lock.md) — `<dir>/lock` store ownership with stale reclaim.
 - [ADR-007-best-pass-timing-estimator.md](docs/decisions/ADR-007-best-pass-timing-estimator.md) — timing gates assert the best pass of N, not the median.
+- [ADR-008-transitive-input-bloom.md](docs/decisions/ADR-008-transitive-input-bloom.md) — `Entry.inputs_bloom` lets unchanged chains validate in O(1).
 
 ## Fuzzing
 

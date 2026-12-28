@@ -1,0 +1,11 @@
+namespace cicatrix
+
+// The facade constants: the version of the engine and the durable store format version written into
+// every CIC1 record header. They live in `cicatrix.core` so that every other package — and any
+// external consumer — reaches them without depending on the workspace root package.
+
+/// The version of this release.
+pub const cicatrix.VERSION: str = "0.1.0"
+
+/// The durable store format version written into every CIC1 record header.
+pub const cicatrix.FORMAT: u32 = 1u32

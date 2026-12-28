@@ -1247,3 +1247,101 @@ test "gate G14: update through a stale snapshot does not lose a newer cached val
         assert g14_val(again_new, 0u64) == 40u64
     }
 }
+
+test "gate G14: an unrelated input write validates a chain without re-executing it" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let rt: cicatrix.engine.Runtime = cicatrix.engine.Runtime.new(cicatrix.engine.Options {})?
+        defer close14_rt(move rt)
+        assert g14_input(mut rt, "g14_ev_in")
+        assert g14_input(mut rt, "g14_ev_other")
+        assert g14_declare<G14Ev1>(mut rt)
+        assert g14_declare<G14Ev2>(mut rt)
+        assert g14_declare<G14Ev3>(mut rt)
+        assert g14_set_u64(mut rt, "g14_ev_in", 0u64, 10u64)
+        let s1 = cicatrix.engine.Runtime.snapshot(rt)?
+        defer close14_snap(move s1)
+        let first = g14_get<G14Ev3>(s1, cicatrix.core.Key.from_u64(0u64))
+        assert g14_val(first, 0u64) == 13u64
+        let cold: u64 = cicatrix.engine.Runtime.stats(rt).executions
+        assert cold == 3u64
+        assert g14_set_u64(mut rt, "g14_ev_other", 0u64, 99u64)
+        let s2 = cicatrix.engine.Runtime.snapshot(rt)?
+        defer close14_snap(move s2)
+        let again = g14_get<G14Ev3>(s2, cicatrix.core.Key.from_u64(0u64))
+        assert g14_val(again, 0u64) == 13u64
+        assert cicatrix.engine.Runtime.stats(rt).executions == cold
+    }
+}
+
+test "gate G14: writing an input inside a validated chain invalidates every level" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let rt: cicatrix.engine.Runtime = cicatrix.engine.Runtime.new(cicatrix.engine.Options {})?
+        defer close14_rt(move rt)
+        assert g14_input(mut rt, "g14_ev_in")
+        assert g14_declare<G14Ev1>(mut rt)
+        assert g14_declare<G14Ev2>(mut rt)
+        assert g14_declare<G14Ev3>(mut rt)
+        assert g14_set_u64(mut rt, "g14_ev_in", 0u64, 10u64)
+        let s1 = cicatrix.engine.Runtime.snapshot(rt)?
+        defer close14_snap(move s1)
+        let first = g14_get<G14Ev3>(s1, cicatrix.core.Key.from_u64(0u64))
+        assert g14_val(first, 0u64) == 13u64
+        assert g14_set_u64(mut rt, "g14_ev_in", 0u64, 20u64)
+        let s2 = cicatrix.engine.Runtime.snapshot(rt)?
+        defer close14_snap(move s2)
+        let second = g14_get<G14Ev3>(s2, cicatrix.core.Key.from_u64(0u64))
+        assert g14_val(second, 0u64) == 23u64
+        assert cicatrix.engine.Runtime.stats(rt).executions == 6u64
+    }
+}
+
+test "gate G14: a restored chain is not shortcut by its unknown bloom after an input write" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("cicatrix-g14-bloom-restore")?
+        let dir = std.r#test.TempDir.path(tmp)
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let rt1_opt = g14_open(dir, 0u64, 16u64)
+        let .Some(rt1) = rt1_opt else { return }
+        assert g14_input(mut rt1, "g14_ev_in")
+        assert g14_declare<G14Ev1>(mut rt1)
+        assert g14_declare<G14Ev2>(mut rt1)
+        assert g14_declare<G14Ev3>(mut rt1)
+        assert g14_set_u64(mut rt1, "g14_ev_in", 0u64, 1u64)
+        let cold = g14_get_u64_rt(rt1, q14("g14_ev3"), cicatrix.core.Key.from_u64(0u64))
+        assert cold == 4u64
+        close14_rt(move rt1)
+        let rt2_opt = g14_open(dir, 0u64, 16u64)
+        let .Some(rt2) = rt2_opt else { return }
+        defer close14_rt(move rt2)
+        assert g14_input(mut rt2, "g14_ev_in")
+        assert g14_declare<G14Ev1>(mut rt2)
+        assert g14_declare<G14Ev2>(mut rt2)
+        assert g14_declare<G14Ev3>(mut rt2)
+        assert g14_set_u64(mut rt2, "g14_ev_in", 0u64, 2u64)
+        let warm = g14_get_u64_rt(rt2, q14("g14_ev3"), cicatrix.core.Key.from_u64(0u64))
+        assert warm == 5u64
+        assert cicatrix.engine.Runtime.stats(rt2).executions == 3u64
+    }
+}
+
+test "gate G14: eviction between snapshots keeps the chain exact after a later input write" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let rt: cicatrix.engine.Runtime = cicatrix.engine.Runtime.new(cicatrix.engine.Options { max_entries: 3u64 })?
+        defer close14_rt(move rt)
+        assert g14_input(mut rt, "g14_ev_in")
+        assert g14_declare<G14Ev1>(mut rt)
+        assert g14_declare<G14Ev2>(mut rt)
+        assert g14_declare<G14Ev3>(mut rt)
+        assert g14_set_u64(mut rt, "g14_ev_in", 0u64, 10u64)
+        let s1 = cicatrix.engine.Runtime.snapshot(rt)?
+        defer close14_snap(move s1)
+        let first = g14_get<G14Ev3>(s1, cicatrix.core.Key.from_u64(0u64))
+        assert g14_val(first, 0u64) == 13u64
+        let _ = cicatrix.engine.Runtime.flush(mut rt)?
+        assert g14_set_u64(mut rt, "g14_ev_in", 0u64, 30u64)
+        let s2 = cicatrix.engine.Runtime.snapshot(rt)?
+        defer close14_snap(move s2)
+        let second = g14_get<G14Ev3>(s2, cicatrix.core.Key.from_u64(0u64))
+        assert g14_val(second, 0u64) == 33u64
+    }
+}
