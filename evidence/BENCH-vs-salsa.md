@@ -136,3 +136,27 @@ note above predicts — B4 edit median 45.990 ms (min 7.576 ms, still 100 re-exe
 nodes), B1 median 65.3 ns/hit (min 5.2 ns/hit), cycle panic reproduced. That is the honest reading:
 on this machine salsa stays ahead on B1 and on the B4 edit pass, by a margin that depends on who
 else is running, and the cycle row belongs to cicatrix either way.
+
+## Perf lane re-measurement — blocked by shared-host load (2026-12-28)
+
+The B4 O(1) unchanged-chain validation (`Entry.inputs_bloom`, ADR-008) and the B1 hot-path clone
+cleanups landed, but the shared host never dropped below the crew rule's quiet-host threshold
+(1-minute load average < 8). `uptime` samples during the window: `25.01 31.31 35.27`,
+`31.14 34.91 40.83`, `35.89 35.24 38.62`, `108.61 92.07 73.02` (10 logical CPUs). Under those loads
+the timing gates and the salsa harness are contention-dominated, so **no new timing number is
+published here**; only the structural gates were checked (`gate G10: B4` 100 edit executions of
+100 000 cold, `gate G14`/`G19` oracle and eviction/restore cases green).
+
+Rerun the head-to-head on a quiet host (once `uptime` shows a 1-minute load < 8):
+
+```sh
+export PATH="$HOME/.blood/bin:$PATH"
+export BLOOD_TOOLCHAIN=local
+blood load .
+blood test -k 'gate G10' --release --timeout=900
+blood test -k 'gate G24' --release --timeout=900
+cd bench/compare/salsa && cargo run --release
+```
+
+Record the load average, the exact command and the median of at least five interleaved runs before
+updating the tables above.
