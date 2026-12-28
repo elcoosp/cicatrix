@@ -11,6 +11,8 @@ on:
 
 jobs:
   halyard:
+    # Disabled until halyard publishes prebuilt binaries (no recompiling from source in CI).
+    if: false
     runs-on: ubuntu-latest
     continue-on-error: true
     steps:

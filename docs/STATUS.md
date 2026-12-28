@@ -1,0 +1,59 @@
+# Status
+
+Head of `main` at the time of writing: see the repo history. Blood toolchain: **0.0.25** (pinned in
+`workspace.blood`). CI: [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) — install Blood 0.0.25,
+`blood pkg fetch`, lockfile guard, `blood check`, then the deterministic gates.
+
+## Tests
+
+**310 `test` blocks** in `gates/` (all titled `gate G<n>: …`), run with `blood test`:
+
+| Gate | Tests | What |
+|---|---:|---|
+| G0 | 3 | workspace loads, facade constants, core fingerprints, u64 codec |
+| G1 | 22 | core types, codecs, memo table, eviction order |
+| G2 | 15 | dependency graph, cycle paths, validation predicates |
+| G3 | 25 | fetch / validate / execute, early cutoff, error taxonomy |
+| G4 | 14 | events, counters, explain, dot |
+| G5 | 9 | shared snapshots, single flight, cancellation (VM + native) |
+| G6 | 21 | CIC1 record codec, fail-closed decode, store, gc |
+| G7 | 12 | durable runtime: restore, flush, eviction |
+| G8 | 15 | event / stats / trace / DOT rendering |
+| G9 | 18 | the `cicatrix` CLI, 7 subcommands, exit codes |
+| G10 | 8 | benchmark SLOs B1–B7 (`--release`) |
+| G11 | 12 | miniature compiler pipeline example |
+| G12 | 11 | model oracle, determinism, record fuzzing |
+| G13 | 6 | performance pass: B1, B4, B5, B6, B7 (`--release`) |
+| G14 | 36 | adversarial invariants I1–I14, deep chains, cycles, eviction, restore |
+| G15 | 8 | docs reconciled with `slo.toml`, ADR index, frozen API |
+| G16 | 19 | disk hardening: record fuzzing, store invariants, gc determinism |
+| G17 | 4 | timing stability: B1, B5, B7 best-pass re-runs (`--release`) |
+| G18 | 4 | shard co-location: B1, B5, B6 medians + SharedSnapshot regression |
+| G19 | 15 | concurrency stress (20 fibers, cancel, eviction), cyclic-DAG fuzzing |
+| G20 | 5 | packed `CICX` restore index, B6 ≤ 150 ms (`--release`) |
+| G21 | 4 | per-call cancellation token |
+| G22 | 8 | cross-process store lock, stale reclaim |
+| G24 | 5 | best-pass timing estimator |
+| G25 | 7 | coag fuzz targets (equivalence, invalidation, stress) + ledger ratchet |
+| G26 | 4 | thrombin diagnostics (`@derive(thrombin.Error)`, CLI renderer) |
+
+(27 gates: G23 was folded into R23 docs sync and has no test file.)
+
+Timing gates (G10, G13, G17, G18, G20, G24) are release-only and calibrated on the arm64 Mac mini
+development host:
+
+```sh
+blood test -k 'gate G10' --release --timeout=900
+```
+
+## Known limits
+
+- The event ring keeps only the last `event_capacity` events.
+- No per-query allocation budget is accounted for inside the engine (the B1 `@budget` probe is the only
+  allocation gate).
+- Timing gates can fail on a saturated host (see `evidence/G24.md`).
+
+## Not yet done / downstream
+
+- R27 (cicatrix consumed by clot) is delivered in `clot` v0.15.0 as `pkg/clot.cicatrix`.
+- No git tags / releases cut yet (halyard proposes `v0.0.1` for the 13 packages).

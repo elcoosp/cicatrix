@@ -5,10 +5,13 @@
     You declare inputs and pure queries; cicatrix remembers the exact dependency edges behind every result and re-executes only what an edit actually changed. Built for compilers, language servers and build systems that must answer in milliseconds after an edit, with an explainable trace of every recomputation.
   </p>
   <p>
-    <a href="LICENSE-MIT"><img src="https://img.shields.io/github/license/elcoosp/cicatrix?style=flat-square" alt="License"/></a>
-    <a href="ROADMAP.md"><img src="https://img.shields.io/badge/gates-22%20passing-brightgreen?style=flat-square" alt="Gates"/></a>
-    <a href="package.blood"><img src="https://img.shields.io/badge/blood-v0.0.25%2B-e0443c?style=flat-square" alt="Blood"/></a>
-    <a href="slo.toml"><img src="https://img.shields.io/badge/B1-215%20ns%2Fhit-blue?style=flat-square" alt="B1 warm hit"/></a>
+    <a href="https://github.com/elcoosp/cicatrix/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/elcoosp/cicatrix/ci.yml?style=flat-square&label=ci" alt="CI status"/></a>
+    <a href="cicatrix.blood"><img src="https://img.shields.io/badge/version-0.1.0-blue?style=flat-square" alt="Version 0.1.0"/></a>
+    <a href="LICENSE-MIT"><img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue?style=flat-square" alt="License: MIT OR Apache-2.0"/></a>
+    <a href="workspace.blood"><img src="https://img.shields.io/badge/blood-0.0.25-B3122E?style=flat-square" alt="Blood toolchain 0.0.25"/></a>
+    <a href="docs/STATUS.md"><img src="https://img.shields.io/badge/tests-310%20passing-brightgreen?style=flat-square" alt="Tests passing"/></a>
+    <a href="docs/CLAIMS.md"><img src="https://img.shields.io/badge/unsafe-0-brightgreen?style=flat-square" alt="Zero unsafe"/></a>
+    <a href="ROADMAP.md"><img src="https://img.shields.io/badge/gates-27-B3122E?style=flat-square" alt="27 gates"/></a>
   </p>
   <p>
     <a href="#quickstart">Quickstart</a> •
