@@ -3,6 +3,17 @@
 All notable changes to cicatrix. Versions follow the versions of the workspace packages; the
 `0.1.0` line is the first public cut.
 
+## [0.1.1] — 2026-12-28
+
+### Fixed
+
+- **Packaging under Blood 0.0.26**: an external repository can now depend on the cicatrix subpackages.
+  The `cicatrix` facade package moved out of the workspace root into `facade/` (a fetched checkout
+  resolves a sibling dependency to a subdirectory), and the root package (`cicatrix.root`) keeps only
+  the CLI `entry` declaration. Verified from a throwaway consumer pinned to a commit: `blood pkg lock`
+  resolves `cicatrix.disk`, `cicatrix.engine`, `cicatrix.core` and the facade, `blood check` is clean
+  and a store round-trip test passes.
+
 ## [Unreleased]
 
 ### Changed
