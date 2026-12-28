@@ -58,6 +58,13 @@ blood test -k 'gate G10' --release --timeout=900
   timing gates (`G10`, `G13`, `G17`, `G18`, `G20`, `G24`) with `--release --timeout=900` on an idle
   machine; the default `blood test` run exercises them in a debug build and times them out.
 
+## Upstream gap blocking a load-immune timing gate
+
+`std.perf` exposes only `now_ns()` (wall clock) — no process or thread CPU-time clock — so a timing
+gate on a shared host measures scheduler contention as well as the engine. The gates take the best
+pass of N (ADR-007) and stay green on an idle host; they cannot be made immune to a host at load 40
+without a CPU clock upstream.
+
 ## Not yet done / downstream
 
 - R27 (cicatrix consumed by clot) is delivered in `clot` v0.15.0 as `pkg/clot.cicatrix`.
