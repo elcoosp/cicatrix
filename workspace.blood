@@ -1,7 +1,7 @@
 /// The cicatrix workspace: the facade package plus one member per ARCHITECTURE.md §5 directory.
 /// `gates/` holds the gate tests (one file per gate, titles start with "gate G<n>").
 Workspace {
-    members: [".", "core", "memo", "graph", "engine", "disk", "obs", "cli", "bench", "examples", "fuzz", "adapters/clot", "gates"]
+    members: [".", "core", "memo", "graph", "engine", "disk", "obs", "cli", "bench", "examples", "fuzz", "adapters/clot", "gates", "facade"]
     toolchain: "0.0.26"
     grants: [
         Grant { via: ["coag.campaign", "coag.fit"], caps: [.Fs] }

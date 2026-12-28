@@ -2,6 +2,7 @@ Package {
     name: "cicatrix.disk"
     version: "0.1.0"
     deps: [
+        Dep { name: "cicatrix" },
         Dep { name: "cicatrix.core" },
         Dep { name: "cicatrix.memo" }
     ]

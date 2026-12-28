@@ -1,7 +1,8 @@
-/// `cicatrix`: the incremental computation engine for Blood — memoized queries, dependency scars,
-/// red-green validation, early cutoff, durable memos, and an explainable execution trace.
+// The workspace root package. It declares the entry point so the CLI `main` (the longest dotted
+// prefix of the entry, `cicatrix.cli`) may wire the host layers. The public facade constants live
+// in the `cicatrix` package under `facade/`; no package depends on this root.
 Package {
-    name: "cicatrix"
+    name: "cicatrix.root"
     version: "0.1.0"
     entry: "cicatrix.cli.main"
     caps: [.Fs]

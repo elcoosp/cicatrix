@@ -1,0 +1,11 @@
+namespace cicatrix
+
+// The facade: the two names every consumer and package addresses (`cicatrix.VERSION`,
+// `cicatrix.FORMAT`). It sits in its own subdirectory so a fetched checkout resolves it like any
+// other workspace member; the workspace root package carries only the CLI entry declaration.
+
+/// The version of this release.
+pub const cicatrix.VERSION: str = "0.1.0"
+
+/// The durable store format version written into every CIC1 record header.
+pub const cicatrix.FORMAT: u32 = 1u32
