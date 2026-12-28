@@ -127,3 +127,12 @@ optimisation (rust-analyzer's workload) and it shows:
   and might change the cycle row's absolute time.
 - **Cold build.** cicatrix B4 has no recorded cold-time field; only the execution count is
   recorded.
+
+## Reproduction run (main, after merge)
+
+Re-ran `cargo run --release` on `main` at 19:51 with the shared host at load average 61.70, 53.16,
+52.12 (10 cores): the shape reproduces and the numbers move with load, exactly as the "Host load"
+note above predicts — B4 edit median 45.990 ms (min 7.576 ms, still 100 re-executions of 100 000
+nodes), B1 median 65.3 ns/hit (min 5.2 ns/hit), cycle panic reproduced. That is the honest reading:
+on this machine salsa stays ahead on B1 and on the B4 edit pass, by a margin that depends on who
+else is running, and the cycle row belongs to cicatrix either way.
