@@ -1,0 +1,71 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && !startsWith(github.ref, 'refs/tags/') }}
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blood
+        run: |
+          curl -fsSLO https://github.com/anomalyco/blood/raw/v0.0.25/tools/install/install.sh
+          sh install.sh --version 0.0.25
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Verify Blood version
+        run: |
+          expected=$(sed -n 's/^[[:space:]]*toolchain:[[:space:]]*"\([^"]*\)".*/\1/p' workspace.blood)
+          test -n "$expected"
+          blood --version | grep -q "blood $expected"
+      - name: Fetch packages
+        run: blood pkg fetch
+      - name: Lockfile is unchanged
+        run: |
+          blood pkg lock --frozen
+          git diff --exit-code -- package.lock
+      - name: Check
+        run: blood check
+
+  gates:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blood
+        run: |
+          curl -fsSLO https://github.com/anomalyco/blood/raw/v0.0.25/tools/install/install.sh
+          sh install.sh --version 0.0.25
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Fetch packages
+        run: blood pkg fetch
+      - name: Gates
+        run: |
+          blood test \
+            gates/g0.blood gates/g1.blood gates/g2.blood gates/g3.blood gates/g4.blood \
+            gates/g5.blood gates/g6.blood gates/g7.blood gates/g8.blood gates/g9.blood \
+            gates/g11.blood gates/g12.blood gates/g14.blood gates/g15.blood gates/g16.blood \
+            gates/g19.blood gates/g21.blood gates/g22.blood gates/g25.blood gates/g26.blood \
+            2>&1 | tee gates-output.log
+      - name: Upload gate output on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gates-output
+          path: gates-output.log
+          if-no-files-found: ignore
+
+# The timing gates (g10, g13, g17, g18, g20, g24) are release-only SLO gates calibrated on the
+# arm64 Mac mini development host; see ARCHITECTURE.md §12 and slo.toml. Run them locally with
+#   blood test -k 'gate G10' --release --timeout=900
+# The halyard release plan lives in .github/workflows/halyard.yml (non-blocking).
