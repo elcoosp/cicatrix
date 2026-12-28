@@ -1,7 +1,7 @@
 # cicatrix — architecture
 
 Status: frozen contract v0.1 · owned by the skeleton lane · changes go through `docs/decisions/ADR-NNN-*.md`
-Toolchain pin: Blood **v0.0.25** (`blood --version`)
+Toolchain pin: Blood **v0.0.26** (`blood --version`)
 Upstream reference: [anomalyco/blood](https://github.com/anomalyco/blood), branch `dev`
 
 `cicatrix` is the incremental computation engine for Blood. A host (compiler, language server, build
@@ -10,7 +10,7 @@ result together with the dependency edges that produced it: the *scar* of the co
 the same revision is a memo hit; an edited input re-executes only the queries whose inputs actually changed,
 and a recomputed query whose value is unchanged cuts the propagation short (early cutoff).
 
-Everything here is Blood 0.0.25 (`blood guide`, `blood guide language`, `blood guide concurrency`).
+Everything here is Blood 0.0.26 (`blood guide`, `blood guide language`, `blood guide concurrency`).
 
 ---
 

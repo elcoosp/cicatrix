@@ -1,7 +1,7 @@
 # Status
 
-Head of `main` at the time of writing: see the repo history. Blood toolchain: **0.0.25** (pinned in
-`workspace.blood`). CI: [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) — install Blood 0.0.25,
+Head of `main` at the time of writing: see the repo history. Blood toolchain: **0.0.26** (pinned in
+`workspace.blood`). CI: [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) — install Blood 0.0.26,
 `blood pkg fetch`, lockfile guard, `blood check`, then the deterministic gates.
 
 ## Tests

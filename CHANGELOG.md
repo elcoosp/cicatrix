@@ -3,6 +3,19 @@
 All notable changes to cicatrix. Versions follow the versions of the workspace packages; the
 `0.1.0` line is the first public cut.
 
+## [Unreleased]
+
+### Changed
+
+- Moved to **Blood 0.0.26**: workspace toolchain pin, every package manifest declares the packages it
+  references (facade `cicatrix` where `VERSION`/`FORMAT` are read, `cicatrix.obs` in the bench, `coag.corpus`
+  in the fuzz package), the gate package's dependencies moved from `test_deps` to `deps` because its
+  helpers use them, the workspace `coag` pin bumped to **v0.1.1** (0.0.26 declares the missing `verify`
+  dependency in `coag.cov`), the obsolete `coag.corpus`/`coag.report` grants dropped, and the workspace
+  entry declared in the root manifest so `cicatrix.cli.main` may still `provide { std.sys.SystemFs, … }`.
+- CI installs Blood 0.0.26; the halyard job uses the published prebuilt installer
+  (`halyard-install.sh`) instead of building halyard from source.
+
 ## [0.1.0] — 2026-12-28
 
 First release: the full engine described in [ARCHITECTURE.md](ARCHITECTURE.md), 27 gates green.

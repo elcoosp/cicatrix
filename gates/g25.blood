@@ -181,7 +181,7 @@ test "gate G25: the fuzz package pins coag from GitHub and the README documents 
         let root: str = g25_root()
         let manifest: str = g25_read(root, "fuzz/package.blood")
         assert manifest.contains("https://github.com/elcoosp/coag.git")
-        assert manifest.contains("tag: \"v0.1.0\"")
+        assert manifest.contains("tag: \"v0.1.1\"")
         assert !manifest.contains(".Path")
         let lock: str = g25_read(root, "package.lock")
         assert lock.contains("coag.campaign")

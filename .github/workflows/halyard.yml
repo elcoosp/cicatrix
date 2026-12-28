@@ -1,9 +1,7 @@
 name: halyard
 
-# Read-only release plan for this Blood workspace: builds the halyard CLI from the
-# Blood ecosystem branch and runs `halyard plan --format json`. Pure dry-run: no files,
-# tags or network writes. Non-blocking until the plan is clean, then continue-on-error
-# can be dropped.
+# Read-only release plan for this Blood workspace: installs the published halyard binary and runs
+# `halyard plan --format json`. Pure dry-run: no files, tags or network writes.
 
 on:
   push:
@@ -11,20 +9,16 @@ on:
 
 jobs:
   halyard:
-    # Disabled until halyard publishes prebuilt binaries (no recompiling from source in CI).
-    if: false
     runs-on: ubuntu-latest
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
           fetch-tags: true
-      - uses: dtolnay/rust-toolchain@stable
       - name: Install halyard
-        run: cargo install --git https://github.com/elcoosp/halyard --branch feat/blood-ecosystem halyard-cli
-      - name: Plan
-        run: halyard plan --format json | tee halyard-plan.json
+        run: curl -LsSf https://github.com/elcoosp/halyard/releases/latest/download/halyard-install.sh | sh
+      - name: Dogfood halyard plan
+        run: halyard plan --format json > halyard-plan.json
       - name: Upload plan
         if: always()
         uses: actions/upload-artifact@v4
