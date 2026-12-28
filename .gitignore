@@ -4,3 +4,4 @@ out/
 /cicatrix
 ledger.jsonl
 .DS_Store
+bench/compare/salsa/target/

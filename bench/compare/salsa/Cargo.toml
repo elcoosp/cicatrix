@@ -1,0 +1,10 @@
+[package]
+name = "cicatrix-vs-salsa"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+salsa = "=0.29.0"
+
+[profile.release]
+debug = false
