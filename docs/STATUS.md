@@ -52,7 +52,11 @@ blood test -k 'gate G10' --release --timeout=900
 - The event ring keeps only the last `event_capacity` events.
 - No per-query allocation budget is accounted for inside the engine (the B1 `@budget` probe is the only
   allocation gate).
-- Timing gates can fail on a saturated host (see `evidence/G24.md`).
+- Timing gates can fail on a saturated host (see `evidence/G24.md`). Measured on this device with the
+  shared host at load average 43 on 10 cores, G24's B1 best-pass read **3158 ns/hit** against the
+  400 ns budget (quiet host: 215 ns/hit) — a scheduling artefact, not an engine regression. Run the
+  timing gates (`G10`, `G13`, `G17`, `G18`, `G20`, `G24`) with `--release --timeout=900` on an idle
+  machine; the default `blood test` run exercises them in a debug build and times them out.
 
 ## Not yet done / downstream
 
