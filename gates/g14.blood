@@ -1364,3 +1364,76 @@ test "gate G14: eviction between snapshots keeps the chain exact after a later i
         assert g14_val(second, 0u64) == 33u64
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// A forged (or corrupt) durable record can carry a cyclic dep graph: the restored validation walk
+// has no cycle check of its own, so it is bounded and the engine recomputes instead of looping.
+// ---------------------------------------------------------------------------------------------
+
+priv fn rv2_q(name: str) -> cicatrix.core.QueryId {
+    cicatrix.core.QueryId { name: name.clone(), version: 1u32 }
+}
+
+priv fn rv2_in(name: str) -> cicatrix.core.Spec {
+    cicatrix.core.Spec { name: name.clone(), version: 1u32, kind: .Input, durability: .Low }
+}
+
+priv fn rv2_der(name: str) -> cicatrix.core.Spec {
+    cicatrix.core.Spec { name: name.clone(), version: 1u32, kind: .Derived, durability: .Low }
+}
+
+priv fn rv2_as(v: cicatrix.core.Value, d: u64) -> u64 {
+    match cicatrix.core.Value.as_u64(v) { .Some(n) => n, .None => d }
+}
+
+priv fn rv2_close_rt(move rt: cicatrix.engine.Runtime) needs { std.sys.Fs } {
+    let _ = try { cicatrix.engine.Runtime.close(move rt)? } catch { e => { let _ = e; 0u64 } }
+}
+
+priv fn rv2_write_raw(path: str, bytes: Vec<u8>) -> () needs { std.sys.Fs } fails { cicatrix.core.Error } {
+    let r: Result<(), std.sys.IoError> = try std.sys.Fs.write(path, bytes)
+    match r { .Ok(_) => (), .Err(_) => fail .Io { why: "g14: write failed" } }
+}
+
+priv fn rv2_mkdir(path: str) -> () needs { std.sys.Fs } fails { cicatrix.core.Error } {
+    let r: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(path)
+    match r { .Ok(_) => (), .Err(_) => fail .Io { why: "g14: mkdir failed" } }
+}
+
+priv struct RV2Rec {}
+impl cicatrix.engine.Query for RV2Rec {
+    fn spec() -> cicatrix.core.Spec { rv2_der("rv2_rec") }
+    fn compute(db: cicatrix.engine.Db, key: cicatrix.core.Key) -> cicatrix.core.Value fails { cicatrix.core.Error } {
+        let v = cicatrix.engine.Db.get_by(db, rv2_q("rv2_rec_in"), key)?
+        cicatrix.core.Value.from_u64(rv2_as(v, 0u64) + 1u64)
+    }
+}
+
+test "gate G14: a forged cyclic restored record terminates and recomputes" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("cicatrix-g14-cyc-restore")?
+        let dir = std.r#test.TempDir.path(tmp)
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let sub: str = std.path.join(dir, "entries/00")
+        rv2_mkdir(sub)?
+        let kfp = cicatrix.core.Key.fingerprint(cicatrix.core.Key.from_u64(0u64))
+        let st: cicatrix.core.Stamp = cicatrix.core.Stamp { epoch: 0u64, seq: 1u64 }
+        let ea = cicatrix.memo.Entry.new(rv2_q("rv2_rec"), kfp, cicatrix.core.encode_u64(42u64), st)
+        ea.deps = Vec.new<cicatrix.core.Dep>()
+        ea.deps.push(cicatrix.core.Dep { query: rv2_q("rv2_rec_b"), key: kfp, changed_at: st })
+        let eb = cicatrix.memo.Entry.new(rv2_q("rv2_rec_b"), kfp, cicatrix.core.encode_u64(42u64), st)
+        eb.deps = Vec.new<cicatrix.core.Dep>()
+        eb.deps.push(cicatrix.core.Dep { query: rv2_q("rv2_rec"), key: kfp, changed_at: st })
+        rv2_write_raw(std.path.join(sub, "cyc_a.entry"), cicatrix.disk.encode_record(ea))?
+        rv2_write_raw(std.path.join(sub, "cyc_b.entry"), cicatrix.disk.encode_record(eb))?
+        let rt: cicatrix.engine.Runtime = cicatrix.engine.Runtime.new(cicatrix.engine.Options { dir: dir.clone(), max_entries: 0u64, event_capacity: 16u64 })?
+        defer rv2_close_rt(move rt)
+        let _ = cicatrix.engine.Runtime.input(mut rt, rv2_in("rv2_rec_in"))?
+        let _ = cicatrix.engine.Runtime.declare<RV2Rec>(mut rt)?
+        let _ = cicatrix.engine.Runtime.set(mut rt, rv2_q("rv2_rec_in"), cicatrix.core.Key.from_u64(0u64), cicatrix.core.Value.from_u64(100u64))?
+        let snap: cicatrix.engine.Snapshot = cicatrix.engine.Runtime.snapshot(rt)?
+        defer cicatrix.engine.Snapshot.close(move snap)
+        let v = cicatrix.engine.Snapshot.get_by(snap, rv2_q("rv2_rec"), cicatrix.core.Key.from_u64(0u64))?
+        assert rv2_as(v, 0u64) == 101u64
+    }
+}

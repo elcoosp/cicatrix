@@ -2150,7 +2150,13 @@ priv fn fetch_probe(
                             .Fetched { value, changed_at, key_fp, bloom: b } => {
                                 return ProbeResult.Ready { fetched: Fetched { value: value, changed_at: changed_at, key_fp: key_fp, bloom: b } }
                             },
-                            .Slot { .. } => fail .UnknownQuery { query: id.clone() },
+                            .Slot { state } => {
+                                // A capped restored walk (VAL_MAX_DEPTH) or a slot that is absent
+                                // asks for a recompute rather than an error.
+                                let _ = state
+                                force_exec = true
+                                continue
+                            },
                         }
                     }
                     let vres: Result<Fetched, cicatrix.core.Error> = validate_entry(world, now, slot0, id, tok)
