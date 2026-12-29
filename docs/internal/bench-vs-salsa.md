@@ -160,3 +160,31 @@ cd bench/compare/salsa && cargo run --release
 
 Record the load average, the exact command and the median of at least five interleaved runs before
 updating the tables above.
+
+## Measured after the two performance lanes (2026-12-29)
+
+Host rule applied: a number is published only from a 1-minute load under 8, and the load is recorded.
+
+**cicatrix** — clean worktree of `main` (2968e32: `get_u64` fast path, sharded probe, prehashed table
+key, transitive-input bloom), release build, probe calling `cicatrix.bench.b1_warm` and `b4_edit`:
+
+```
+LOADS: 1-min load 7.73 before, 7.27 after
+B1 entries=1000 hits=1000000 per_hit_median=145 per_hit_best=143 nanos_median=145136375
+B4 nodes=100000 roots=1000 cold=100000 edit_executions=100 edit_nanos=4335833
+```
+
+- **B1 warm hit**: **145 ns/hit median, 143 ns best** (was 214 ns/hit median, 211 best before the
+  lanes) — the integer-key fast path and the probe cuts bought ~1.5×.
+- **B4 edit pass**: **4.34 ms** with 100 re-executions out of 100 000 nodes (was 205 ms) — the bloom
+  shortcut made the 999 unchanged chains O(1), a ~47× gain.
+
+**salsa 0.29.0** — same machine, `cargo run --release`, **load 13.9–14.5** (above the threshold, so
+this row is indicative, not a published claim): B4 edit median 8.024 ms (min 6.874), B1 median
+8.2 ns/hit (min 5.7), B7 cycle panic median 1.44 ms.
+
+Reading, with the caveat that the salsa run was not on a quiet host: cicatrix is now ahead on the B4
+edit pass (4.34 ms at load 7.7 vs salsa 8.02 ms at load 14 — a lower load flatters the faster time,
+so the direction is right but the margin is not exact), and still behind on B1 warm hits (~145 ns vs
+~8 ns) where the owned-`Value` return and the slot probe cost remain. The cycle row is unchanged:
+`Error.Cycle` in ~70 µs vs a salsa panic.
