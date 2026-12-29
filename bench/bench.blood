@@ -213,7 +213,7 @@ priv fn b1_once(snap: cicatrix.engine.Snapshot, rt: cicatrix.engine.Runtime) -> 
     let start: u64 = std.perf.now_ns()
     let sum: u64 = 0u64
     for i in 0..B1_HITS {
-        let v = cicatrix.engine.Snapshot.get<B1Query>(snap, cicatrix.core.Key.from_u64(i % B1_ENTRIES))?
+        let v = cicatrix.engine.Snapshot.get_u64<B1Query>(snap, i % B1_ENTRIES)?
         sum = sum + as_u64(v, 0u64)
     }
     let elapsed: u64 = std.perf.now_ns() - start
@@ -235,7 +235,7 @@ pub fn b1_warm() -> B1Outcome needs { std.sys.Fs } fails { cicatrix.core.Error }
     defer close_snap(move snap)
     let built: bool = true
     for i in 0..B1_ENTRIES {
-        let v = cicatrix.engine.Snapshot.get<B1Query>(snap, cicatrix.core.Key.from_u64(i))?
+        let v = cicatrix.engine.Snapshot.get_u64<B1Query>(snap, i)?
         if as_u64(v, 0u64) != i + 1u64 { built = false }
     }
     let warm: (u64, u64, u64) = b1_once(snap, rt)?

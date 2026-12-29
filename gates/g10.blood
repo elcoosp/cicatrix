@@ -200,3 +200,88 @@ test "gate G10: slo.toml thresholds parse and report lines use the documented fo
     }
 }
 
+
+/// One warm hit through the integer-key fast path under the ADR-001 allocation floor.
+@budget(max_heap_allocs: 1)
+priv fn g10_hit_u64_once(snap: cicatrix.engine.Snapshot, v: u64) -> u64 {
+    let res: Result<cicatrix.core.Value, cicatrix.core.Error> = try {
+        Result.Ok(cicatrix.engine.Snapshot.get_u64<G10Q>(snap, v)?)
+    } catch {
+        e => Result.Err(e)
+    }
+    match res {
+        .Ok(v) => as10_u64(v, 9999u64),
+        .Err(_) => 9999u64,
+    }
+}
+
+/// Builds 8 cells through one path (`old_first`: Snapshot.get, else Snapshot.get_u64), then
+/// reads them back through the other path; returns true when values match, no extra execution
+/// happened and every second-pass call counted as a hit.
+priv fn g10_u64_interchange(old_first: bool) -> bool needs { std.sys.Fs } fails { cicatrix.core.Error } {
+    let rt: cicatrix.engine.Runtime = cicatrix.engine.Runtime.new(cicatrix.engine.Options {})?
+    defer g10_close_rt(move rt)
+    let input: cicatrix.core.QueryId = cicatrix.engine.Runtime.input(mut rt, cicatrix.core.Spec {
+        name: "g10_in", version: 1u32, kind: .Input, durability: .Low,
+    })?
+    let _ = cicatrix.engine.Runtime.declare<G10Q>(mut rt)?
+    for i in 0..8u64 {
+        let _ = cicatrix.engine.Runtime.set(mut rt, input, cicatrix.core.Key.from_u64(i), cicatrix.core.Value.from_u64(100u64 + i))?
+    }
+    let snap: cicatrix.engine.Snapshot = cicatrix.engine.Runtime.snapshot(rt)?
+    defer g10_close_snap(move snap)
+    if old_first {
+        for i in 0..8u64 {
+            let got = cicatrix.engine.Snapshot.get<G10Q>(snap, cicatrix.core.Key.from_u64(i))?
+            if as10_u64(got, 0u64) != 101u64 + i { return false }
+        }
+    } else {
+        for i in 0..8u64 {
+            let got = cicatrix.engine.Snapshot.get_u64<G10Q>(snap, i)?
+            if as10_u64(got, 0u64) != 101u64 + i { return false }
+        }
+    }
+    let before: cicatrix.obs.Stats = cicatrix.engine.Runtime.stats(rt)
+    if old_first {
+        for i in 0..8u64 {
+            let got = cicatrix.engine.Snapshot.get_u64<G10Q>(snap, i)?
+            if as10_u64(got, 0u64) != 101u64 + i { return false }
+        }
+    } else {
+        for i in 0..8u64 {
+            let got = cicatrix.engine.Snapshot.get<G10Q>(snap, cicatrix.core.Key.from_u64(i))?
+            if as10_u64(got, 0u64) != 101u64 + i { return false }
+        }
+    }
+    let after: cicatrix.obs.Stats = cicatrix.engine.Runtime.stats(rt)
+    after.executions == before.executions && (after.hits - before.hits) == 8u64
+}
+
+test "gate G10: Snapshot.get_u64 and Snapshot.get address the same memo cells in both directions" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        assert g10_u64_interchange(true)?
+        assert g10_u64_interchange(false)?
+    }
+}
+
+test "gate G10: Snapshot.get_u64 warm hit allocates only the returned Value" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let out: u64 = try {
+            let rt: cicatrix.engine.Runtime = cicatrix.engine.Runtime.new(cicatrix.engine.Options {})?
+            defer g10_close_rt(move rt)
+            let input: cicatrix.core.QueryId = cicatrix.engine.Runtime.input(mut rt, cicatrix.core.Spec {
+                name: "g10_in", version: 1u32, kind: .Input, durability: .Low,
+            })?
+            let _ = cicatrix.engine.Runtime.declare<G10Q>(mut rt)?
+            let _ = cicatrix.engine.Runtime.set(mut rt, input, cicatrix.core.Key.from_u64(7u64), cicatrix.core.Value.from_u64(41u64))?
+            let snap: cicatrix.engine.Snapshot = cicatrix.engine.Runtime.snapshot(rt)?
+            defer g10_close_snap(move snap)
+            let warm = cicatrix.engine.Snapshot.get_u64<G10Q>(snap, 7u64)?
+            let _ = warm
+            g10_hit_u64_once(snap, 7u64)
+        } catch {
+            e => { let _ = e; 0u64 }
+        }
+        assert out == 42u64
+    }
+}

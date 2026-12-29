@@ -15,8 +15,45 @@ pub struct Entry {
     pub inputs_bloom: [u64; 4] = [0u64; 4]
 }
 
+/// A table key carrying its precomputed slot hash so map probes never rehash the 32-byte key
+/// fingerprint.
+@derive(Eq)
+priv struct TableKey { h: u64, slot: cicatrix.core.Slot }
+
+impl std.Hash for TableKey {
+    fn hash(k: TableKey) -> u64 { k.h }
+}
+
 /// The in-memory memo table: at most one entry per `(query, key)`.
-pub struct Table { priv entries: Map<cicatrix.core.Slot, Entry> }
+pub struct Table { priv entries: Map<TableKey, Entry> }
+
+@overflow(wrap)
+priv fn fnv_str(mut h: u64, s: str) -> u64 {
+    let i: u64 = 0u64
+    while i < s.len() {
+        h = (h ^ s.byte(i).to_u64()) * 1099511628211u64
+        i = i + 1u64
+    }
+    h
+}
+
+/// A cheap deterministic digest of a slot; equal slots always share it.
+@overflow(wrap)
+pub fn cicatrix.memo.Table.slot_hash(slot: cicatrix.core.Slot) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    h = fnv_str(mut h, slot.query.name)
+    h = (h ^ slot.query.version.to_u64()) * 1099511628211u64
+    let i: u64 = 0u64
+    while i < 32u64 {
+        h = (h ^ slot.key.bytes[i].to_u64()) * 1099511628211u64
+        i = i + 1u64
+    }
+    h
+}
+
+priv fn table_key(slot: cicatrix.core.Slot) -> TableKey {
+    TableKey { h: cicatrix.memo.Table.slot_hash(slot), slot: slot.clone() }
+}
 
 /// A fresh entry for a value just computed at `at`: `changed_at = verified_at = at`.
 pub fn cicatrix.memo.Entry.new(
@@ -38,30 +75,40 @@ pub fn cicatrix.memo.Entry.slot(e: Entry) -> cicatrix.core.Slot {
     cicatrix.core.Slot { query: e.query.clone(), key: e.key }
 }
 
-pub fn cicatrix.memo.Table.new() -> Table { Table { entries: Map.new<cicatrix.core.Slot, Entry>() } }
+pub fn cicatrix.memo.Table.new() -> Table { Table { entries: Map.new<TableKey, Entry>() } }
 
 pub fn cicatrix.memo.Table.len(t: Table) -> u64 { t.entries.len() }
 
-pub fn cicatrix.memo.Table.contains(t: Table, slot: cicatrix.core.Slot) -> bool { t.entries.contains(slot) }
+pub fn cicatrix.memo.Table.contains(t: Table, slot: cicatrix.core.Slot) -> bool {
+    t.entries.contains(table_key(slot))
+}
 
-pub fn cicatrix.memo.Table.peek(t: Table, slot: cicatrix.core.Slot) -> Option<Entry> { t.entries.lookup(slot) }
+pub fn cicatrix.memo.Table.peek(t: Table, slot: cicatrix.core.Slot) -> Option<Entry> {
+    t.entries.lookup(table_key(slot))
+}
 
 /// Borrows one entry in place. The view is valid only while the table is unmodified.
 pub fn cicatrix.memo.Table.peek_view(t: Table, slot: cicatrix.core.Slot) -> Option<view Entry> {
-    t.entries.get_view(slot)
+    t.entries.get_view(table_key(slot))
+}
+
+/// Borrows one entry in place using a precomputed `Table.slot_hash(slot)`.
+pub fn cicatrix.memo.Table.peek_view_h(t: Table, h: u64, slot: cicatrix.core.Slot) -> Option<view Entry> {
+    t.entries.get_view(TableKey { h: h, slot: slot.clone() })
 }
 
 pub fn cicatrix.memo.Table.put(mut t: Table, move e: Entry) {
     let slot: cicatrix.core.Slot = cicatrix.memo.Entry.slot(e)
-    t.entries.insert(move slot, move e)
+    let k: TableKey = table_key(slot)
+    t.entries.insert(move k, move e)
 }
 
 pub fn cicatrix.memo.Table.take(mut t: Table, slot: cicatrix.core.Slot) -> Option<Entry> {
-    t.entries.remove(slot)
+    t.entries.remove(table_key(slot))
 }
 
 pub fn cicatrix.memo.Table.drop(mut t: Table, slot: cicatrix.core.Slot) -> bool {
-    match t.entries.remove(slot) {
+    match t.entries.remove(table_key(slot)) {
         .Some(_) => true,
         .None => false,
     }
@@ -73,7 +120,7 @@ pub fn cicatrix.memo.Table.clear(mut t: Table) { t.entries.clear() }
 pub fn cicatrix.memo.Table.slots(t: Table) -> Vec<cicatrix.core.Slot> {
     let out: Vec<cicatrix.core.Slot> = Vec.new<cicatrix.core.Slot>()
     for k in t.entries.keys_view() {
-        out.push(k.clone())
+        out.push(k.slot.clone())
     }
     out
 }
@@ -96,7 +143,7 @@ pub fn cicatrix.memo.Table.oldest(t: Table, n: u64) -> Vec<cicatrix.core.Slot> {
                 durability: e.durability,
                 changed_at: e.changed_at,
                 vlen: e.value.len(),
-                slot: k.clone(),
+                slot: k.slot.clone(),
             })
         }
     }
