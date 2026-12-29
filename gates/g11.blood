@@ -227,7 +227,9 @@ test "gate G11: editing one file does not execute the other files' queries" {
         let _ = g11_gather(rt, cicatrix.examples.FILE_B)?
         let tail: Vec<cicatrix.obs.Event> = g11_events_since(rt, mark)
         assert cicatrix.examples.count_executions(tail) == 0u64
-        assert cicatrix.examples.count_validations(tail) == 5u64
+        // The transitive-input bloom (ADR-008) answers the whole chain from its root, so one
+        // validation event is recorded where the deep walk used to record one per file.
+        assert cicatrix.examples.count_validations(tail) == 1u64
     }
 }
 

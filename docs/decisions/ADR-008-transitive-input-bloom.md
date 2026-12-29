@@ -38,3 +38,8 @@ No public function signature changes; the frozen names in ARCHITECTURE §5 do no
   unverified) is preserved verbatim.
 - The bloom is in-memory only and is not part of the CIC1 record; this is deliberate so the disk
   format stays frozen.
+- **Observable trace change**: a chain resolved by the shortcut emits one `Validated` event for the
+  entry the shortcut answers, instead of one per dependency the deep walk visited. Gate G11's
+  "editing one file does not execute the other files' queries" records this: 0 executions and 1
+  validation (it asserted 5 before the bloom). `explain` therefore shows the validated root, not the
+  skipped interior nodes; the value contract is unchanged.
