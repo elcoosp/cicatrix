@@ -285,3 +285,49 @@ test "gate G10: Snapshot.get_u64 warm hit allocates only the returned Value" {
         assert out == 42u64
     }
 }
+
+test "gate G10: B1 u64 hits stay coherent across index re-sets and snapshot revisions" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let rt: cicatrix.engine.Runtime = cicatrix.engine.Runtime.new(cicatrix.engine.Options {})?
+        defer g10_close_rt(move rt)
+        let input: cicatrix.core.QueryId = cicatrix.engine.Runtime.input(mut rt, cicatrix.core.Spec {
+            name: "g10_in", version: 1u32, kind: .Input, durability: .Low,
+        })?
+        let _ = cicatrix.engine.Runtime.declare<G10Q>(mut rt)?
+        for i in 0..256u64 {
+            let _ = cicatrix.engine.Runtime.set(mut rt, input, cicatrix.core.Key.from_u64(i), cicatrix.core.Value.from_u64(100u64 + i))?
+        }
+        let snap_old: cicatrix.engine.Snapshot = cicatrix.engine.Runtime.snapshot(rt)?
+        defer g10_close_snap(move snap_old)
+        for i in 0..256u64 {
+            let got = cicatrix.engine.Snapshot.get_u64<G10Q>(snap_old, i)?
+            assert as10_u64(got, 0u64) == 101u64 + i
+        }
+        let _ = cicatrix.engine.Runtime.set(mut rt, input, cicatrix.core.Key.from_u64(7u64), cicatrix.core.Value.from_u64(900u64))?
+        let snap_new: cicatrix.engine.Snapshot = cicatrix.engine.Runtime.snapshot(rt)?
+        defer g10_close_snap(move snap_new)
+        let old_seven = cicatrix.engine.Snapshot.get_u64<G10Q>(snap_old, 7u64)?
+        assert as10_u64(old_seven, 0u64) == 108u64
+        let new_seven = cicatrix.engine.Snapshot.get_u64<G10Q>(snap_new, 7u64)?
+        assert as10_u64(new_seven, 0u64) == 901u64
+        for i in 0..256u64 {
+            let got = cicatrix.engine.Snapshot.get_u64<G10Q>(snap_new, i)?
+            if i == 7u64 {
+                assert as10_u64(got, 0u64) == 901u64
+            } else {
+                assert as10_u64(got, 0u64) == 101u64 + i
+            }
+        }
+        let before: cicatrix.obs.Stats = cicatrix.engine.Runtime.stats(rt)
+        for i in 0..256u64 {
+            let got = cicatrix.engine.Snapshot.get_u64<G10Q>(snap_new, i)?
+            if i == 7u64 {
+                assert as10_u64(got, 0u64) == 901u64
+            } else {
+                assert as10_u64(got, 0u64) == 101u64 + i
+            }
+        }
+        let after: cicatrix.obs.Stats = cicatrix.engine.Runtime.stats(rt)
+        assert after.hits - before.hits == 256u64
+    }
+}

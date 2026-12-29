@@ -15,17 +15,30 @@ pub struct Entry {
     pub inputs_bloom: [u64; 4] = [0u64; 4]
 }
 
-/// A table key carrying its precomputed slot hash so map probes never rehash the 32-byte key
-/// fingerprint.
-@derive(Eq)
-priv struct TableKey { h: u64, slot: cicatrix.core.Slot }
-
-impl std.Hash for TableKey {
-    fn hash(k: TableKey) -> u64 { k.h }
+/// One stored slot in the flat table: its precomputed hash and the slot it addresses.
+priv struct SlotHead {
+    h: u64
+    slot: cicatrix.core.Slot
 }
 
-/// The in-memory memo table: at most one entry per `(query, key)`.
-pub struct Table { priv entries: Map<TableKey, Entry> }
+/// The in-memory memo table: at most one entry per `(query, key)`, stored in a flat
+/// open-addressed bucket array probed by slot hash. The full slot is compared only when the
+/// stored hash matches, so a hit costs one hash and one slot comparison.
+pub struct Table {
+    priv heads: Vec<cicatrix.memo.SlotHead>
+    priv entries: Vec<cicatrix.memo.Entry>
+    priv buckets: Vec<u64>
+    priv count: u64
+}
+
+const TABLE_EMPTY: u64 = 0u64
+const TABLE_TOMB: u64 = u64.MAX
+
+@overflow(wrap)
+priv fn table_mix(h: u64) -> u64 {
+    let x: u64 = h * 11400714819323198485u64
+    x ^ (x >> 32u64)
+}
 
 @overflow(wrap)
 priv fn fnv_str(mut h: u64, s: str) -> u64 {
@@ -51,8 +64,143 @@ pub fn cicatrix.memo.Table.slot_hash(slot: cicatrix.core.Slot) -> u64 {
     h
 }
 
-priv fn table_key(slot: cicatrix.core.Slot) -> TableKey {
-    TableKey { h: cicatrix.memo.Table.slot_hash(slot), slot: slot.clone() }
+priv fn table_find(t: Table, h: u64, slot: cicatrix.core.Slot) -> Option<u64> {
+    let cap: u64 = t.buckets.len()
+    if cap == 0u64 { return Option.None }
+    let mask: u64 = cap - 1u64
+    let start: u64 = table_mix(h) & mask
+    let i: u64 = start
+    loop {
+        match t.buckets.get_view(i) {
+            .Some(bv) => {
+                if bv == TABLE_EMPTY { return Option.None }
+                if bv != TABLE_TOMB {
+                    let id: u64 = bv - 1u64
+                    match t.heads.get_view(id) {
+                        .Some(hd) => {
+                            if hd.h == h && hd.slot == slot { return Option.Some(id) }
+                        },
+                        .None => {},
+                    }
+                }
+                i = (i + 1u64) & mask
+                if i == start { return Option.None }
+            },
+            .None => return Option.None,
+        }
+    }
+}
+
+priv fn table_bucket_put(mut t: Table, h: u64, id: u64) {
+    let mask: u64 = t.buckets.len() - 1u64
+    let start: u64 = table_mix(h) & mask
+    let i: u64 = start
+    let target: u64 = id + 1u64
+    loop {
+        match t.buckets.get_view(i) {
+            .Some(bv) => {
+                if bv == TABLE_EMPTY || bv == TABLE_TOMB {
+                    t.buckets[i] = target
+                    return
+                }
+                i = (i + 1u64) & mask
+                if i == start { return }
+            },
+            .None => return,
+        }
+    }
+}
+
+priv fn table_rehash(mut t: Table, new_cap: u64) {
+    t.buckets = Vec.filled<u64>(new_cap, 0u64)
+    let id: u64 = 0u64
+    while id < t.heads.len() {
+        let h: u64 = match t.heads.get_view(id) {
+            .Some(hd) => hd.h,
+            .None => 0u64,
+        }
+        table_bucket_put(mut t, h, id)
+        id = id + 1u64
+    }
+}
+
+priv fn table_remove_at(mut t: Table, id: u64) {
+    let last: u64 = t.entries.len() - 1u64
+    let h_removed: u64 = match t.heads.get_view(id) {
+        .Some(hd) => hd.h,
+        .None => 0u64,
+    }
+    let mask: u64 = t.buckets.len() - 1u64
+    let target: u64 = id + 1u64
+    let start: u64 = table_mix(h_removed) & mask
+    let i: u64 = start
+    loop {
+        match t.buckets.get_view(i) {
+            .Some(bv) => {
+                if bv == target {
+                    t.buckets[i] = TABLE_TOMB
+                    break
+                }
+                i = (i + 1u64) & mask
+                if i == start { break }
+            },
+            .None => break,
+        }
+    }
+    if id != last {
+        let moved_head: Option<cicatrix.memo.SlotHead> = try {
+            Option.Some(t.heads.pop()?)
+        } catch {
+            std.NotFound => Option.None
+        }
+        let moved_entry: Option<cicatrix.memo.Entry> = try {
+            Option.Some(t.entries.pop()?)
+        } catch {
+            std.NotFound => Option.None
+        }
+        match move moved_head {
+            .Some(mh) => {
+                let moved_h: u64 = mh.h
+                t.heads[id] = move mh
+                let old_target: u64 = last + 1u64
+                let new_target: u64 = id + 1u64
+                let j0: u64 = table_mix(moved_h) & mask
+                let j: u64 = j0
+                loop {
+                    match t.buckets.get_view(j) {
+                        .Some(bv) => {
+                            if bv == old_target {
+                                t.buckets[j] = new_target
+                                break
+                            }
+                            j = (j + 1u64) & mask
+                            if j == j0 { break }
+                        },
+                        .None => break,
+                    }
+                }
+            },
+            .None => {},
+        }
+        match move moved_entry {
+            .Some(me) => t.entries[id] = move me,
+            .None => {},
+        }
+    } else {
+        let popped_head: Option<cicatrix.memo.SlotHead> = try {
+            Option.Some(t.heads.pop()?)
+        } catch {
+            std.NotFound => Option.None
+        }
+        let popped_entry: Option<cicatrix.memo.Entry> = try {
+            Option.Some(t.entries.pop()?)
+        } catch {
+            std.NotFound => Option.None
+        }
+        let _ = popped_head
+        let _ = popped_entry
+    }
+    t.count = t.count - 1u64
 }
 
 /// A fresh entry for a value just computed at `at`: `changed_at = verified_at = at`.
@@ -75,52 +223,106 @@ pub fn cicatrix.memo.Entry.slot(e: Entry) -> cicatrix.core.Slot {
     cicatrix.core.Slot { query: e.query.clone(), key: e.key }
 }
 
-pub fn cicatrix.memo.Table.new() -> Table { Table { entries: Map.new<TableKey, Entry>() } }
+pub fn cicatrix.memo.Table.new() -> Table {
+    Table {
+        heads: Vec.new<cicatrix.memo.SlotHead>(),
+        entries: Vec.new<cicatrix.memo.Entry>(),
+        buckets: Vec.new<u64>(),
+        count: 0u64,
+    }
+}
 
-pub fn cicatrix.memo.Table.len(t: Table) -> u64 { t.entries.len() }
+pub fn cicatrix.memo.Table.len(t: Table) -> u64 { t.count }
 
 pub fn cicatrix.memo.Table.contains(t: Table, slot: cicatrix.core.Slot) -> bool {
-    t.entries.contains(table_key(slot))
+    table_find(t, cicatrix.memo.Table.slot_hash(slot), slot) is .Some
 }
 
 pub fn cicatrix.memo.Table.peek(t: Table, slot: cicatrix.core.Slot) -> Option<Entry> {
-    t.entries.lookup(table_key(slot))
+    match table_find(t, cicatrix.memo.Table.slot_hash(slot), slot) {
+        .Some(id) => t.entries.get_cloned(id),
+        .None => Option.None,
+    }
 }
 
 /// Borrows one entry in place. The view is valid only while the table is unmodified.
 pub fn cicatrix.memo.Table.peek_view(t: Table, slot: cicatrix.core.Slot) -> Option<view Entry> {
-    t.entries.get_view(table_key(slot))
+    match table_find(t, cicatrix.memo.Table.slot_hash(slot), slot) {
+        .Some(id) => t.entries.get_view(id),
+        .None => Option.None,
+    }
 }
 
 /// Borrows one entry in place using a precomputed `Table.slot_hash(slot)`.
 pub fn cicatrix.memo.Table.peek_view_h(t: Table, h: u64, slot: cicatrix.core.Slot) -> Option<view Entry> {
-    t.entries.get_view(TableKey { h: h, slot: slot.clone() })
+    match table_find(t, h, slot) {
+        .Some(id) => t.entries.get_view(id),
+        .None => Option.None,
+    }
 }
 
 pub fn cicatrix.memo.Table.put(mut t: Table, move e: Entry) {
     let slot: cicatrix.core.Slot = cicatrix.memo.Entry.slot(e)
-    let k: TableKey = table_key(slot)
-    t.entries.insert(move k, move e)
+    let h: u64 = cicatrix.memo.Table.slot_hash(slot)
+    match table_find(t, h, slot) {
+        .Some(id) => {
+            t.entries[id] = move e
+        },
+        .None => {
+            if t.buckets.len() == 0u64 { table_rehash(mut t, 8u64) }
+            if (t.count + 1u64) * 10u64 >= t.buckets.len() * 7u64 {
+                table_rehash(mut t, t.buckets.len() * 2u64)
+            }
+            let id: u64 = t.entries.len()
+            t.heads.push(SlotHead { h: h, slot: slot })
+            t.entries.push(move e)
+            table_bucket_put(mut t, h, id)
+            t.count = t.count + 1u64
+        },
+    }
 }
 
 pub fn cicatrix.memo.Table.take(mut t: Table, slot: cicatrix.core.Slot) -> Option<Entry> {
-    t.entries.remove(table_key(slot))
+    let h: u64 = cicatrix.memo.Table.slot_hash(slot)
+    match table_find(t, h, slot) {
+        .Some(id) => {
+            let got: Option<Entry> = t.entries.get_cloned(id)
+            table_remove_at(mut t, id)
+            got
+        },
+        .None => Option.None,
+    }
 }
 
 pub fn cicatrix.memo.Table.drop(mut t: Table, slot: cicatrix.core.Slot) -> bool {
-    match t.entries.remove(table_key(slot)) {
-        .Some(_) => true,
+    let h: u64 = cicatrix.memo.Table.slot_hash(slot)
+    match table_find(t, h, slot) {
+        .Some(id) => {
+            table_remove_at(mut t, id)
+            true
+        },
         .None => false,
     }
 }
 
-pub fn cicatrix.memo.Table.clear(mut t: Table) { t.entries.clear() }
+pub fn cicatrix.memo.Table.clear(mut t: Table) {
+    t.heads.clear()
+    t.entries.clear()
+    t.buckets.clear()
+    t.count = 0u64
+}
 
-/// Every slot in the table, in insertion order.
+/// Every slot in the table.
 pub fn cicatrix.memo.Table.slots(t: Table) -> Vec<cicatrix.core.Slot> {
     let out: Vec<cicatrix.core.Slot> = Vec.new<cicatrix.core.Slot>()
-    for k in t.entries.keys_view() {
-        out.push(k.slot.clone())
+    let n: u64 = t.heads.len()
+    let i: u64 = 0u64
+    while i < n {
+        match t.heads.get_view(i) {
+            .Some(hd) => out.push(hd.slot.clone()),
+            .None => {},
+        }
+        i = i + 1u64
     }
     out
 }
@@ -137,15 +339,24 @@ priv struct Ranked {
 /// then value length, then slot identity for a deterministic tie break.
 pub fn cicatrix.memo.Table.oldest(t: Table, n: u64) -> Vec<cicatrix.core.Slot> {
     let ranked: Vec<cicatrix.memo.Ranked> = Vec.new<cicatrix.memo.Ranked>()
-    for k in t.entries.keys_view() {
-        if t.entries.get_view(k) is .Some(e) {
-            ranked.push(cicatrix.memo.Ranked {
-                durability: e.durability,
-                changed_at: e.changed_at,
-                vlen: e.value.len(),
-                slot: k.slot.clone(),
-            })
+    let total: u64 = t.entries.len()
+    let i: u64 = 0u64
+    while i < total {
+        match t.entries.get_view(i) {
+            .Some(e) => {
+                match t.heads.get_view(i) {
+                    .Some(hd) => ranked.push(cicatrix.memo.Ranked {
+                        durability: e.durability,
+                        changed_at: e.changed_at,
+                        vlen: e.value.len(),
+                        slot: hd.slot.clone(),
+                    }),
+                    .None => {},
+                }
+            },
+            .None => {},
         }
+        i = i + 1u64
     }
     ranked.sort_by { a, b =>
         a.durability.cmp(b.durability)
@@ -164,7 +375,7 @@ pub fn cicatrix.memo.Table.oldest(t: Table, n: u64) -> Vec<cicatrix.core.Slot> {
 
 /// Drops entries until the table holds at most `cap` entries; returns how many were dropped.
 pub fn cicatrix.memo.Table.evict(mut t: Table, cap: u64) -> u64 {
-    let len: u64 = t.entries.len()
+    let len: u64 = t.count
     if len <= cap { return 0u64 }
     let victims: Vec<cicatrix.core.Slot> = cicatrix.memo.Table.oldest(t, len - cap)
     let dropped: u64 = 0u64

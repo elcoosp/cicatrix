@@ -282,3 +282,80 @@ test "gate G1: evict on a 100-entry table with cap 40 returns 60" {
         }
     }
 }
+
+test "gate G1: Table keeps every entry across inserts, updates, removals and reinserts" {
+    let t: cicatrix.memo.Table = g1_seed(64u64)
+    for i in 0..16u64 {
+        let q: cicatrix.core.QueryId = cicatrix.core.QueryId { name: "seed", version: 1u32 }
+        let key: cicatrix.core.Fingerprint = cicatrix.core.fingerprint_str(std.text.show(i))
+        let e: cicatrix.memo.Entry = cicatrix.memo.Entry.new(q, key, cicatrix.core.encode_u64(1000u64 + i), g1_stamp(500u64 + i))
+        cicatrix.memo.Table.put(mut t, e)
+    }
+    assert cicatrix.memo.Table.len(t) == 64u64
+    for i in 0..16u64 {
+        let s: cicatrix.core.Slot = cicatrix.core.Slot {
+            query: cicatrix.core.QueryId { name: "seed", version: 1u32 },
+            key: cicatrix.core.fingerprint_str(std.text.show(i)),
+        }
+        assert cicatrix.memo.Table.drop(mut t, s)
+    }
+    assert cicatrix.memo.Table.len(t) == 48u64
+    for i in 16..64u64 {
+        let s: cicatrix.core.Slot = cicatrix.core.Slot {
+            query: cicatrix.core.QueryId { name: "seed", version: 1u32 },
+            key: cicatrix.core.fingerprint_str(std.text.show(i)),
+        }
+        match cicatrix.memo.Table.peek(t, s) {
+            .Some(e) => assert e.value == cicatrix.core.encode_u64(i),
+            .None => assert false,
+        }
+    }
+    for i in 0..8u64 {
+        let q: cicatrix.core.QueryId = cicatrix.core.QueryId { name: "seed", version: 1u32 }
+        let key: cicatrix.core.Fingerprint = cicatrix.core.fingerprint_str(std.text.show(i))
+        let e: cicatrix.memo.Entry = cicatrix.memo.Entry.new(q, key, cicatrix.core.encode_u64(2000u64 + i), g1_stamp(900u64))
+        cicatrix.memo.Table.put(mut t, e)
+    }
+    assert cicatrix.memo.Table.len(t) == 56u64
+    assert cicatrix.memo.Table.slots(t).len() == 56u64
+    for i in 0..8u64 {
+        let s: cicatrix.core.Slot = cicatrix.core.Slot {
+            query: cicatrix.core.QueryId { name: "seed", version: 1u32 },
+            key: cicatrix.core.fingerprint_str(std.text.show(i)),
+        }
+        match cicatrix.memo.Table.peek(t, s) {
+            .Some(e) => assert e.value == cicatrix.core.encode_u64(2000u64 + i),
+            .None => assert false,
+        }
+    }
+}
+
+test "gate G1: Table take of a middle entry returns it and leaves every other probe intact" {
+    let t: cicatrix.memo.Table = g1_seed(48u64)
+    let s0: cicatrix.core.Slot = cicatrix.core.Slot {
+        query: cicatrix.core.QueryId { name: "seed", version: 1u32 },
+        key: cicatrix.core.fingerprint_str("10"),
+    }
+    let taken: Option<cicatrix.memo.Entry> = cicatrix.memo.Table.take(mut t, s0)
+    match taken {
+        .Some(e) => assert e.value == cicatrix.core.encode_u64(10u64),
+        .None => assert false,
+    }
+    assert cicatrix.memo.Table.len(t) == 47u64
+    assert cicatrix.memo.Table.contains(t, cicatrix.core.Slot {
+        query: cicatrix.core.QueryId { name: "seed", version: 1u32 },
+        key: cicatrix.core.fingerprint_str("10"),
+    }) == false
+    for i in 0..48u64 {
+        if i != 10u64 {
+            let s: cicatrix.core.Slot = cicatrix.core.Slot {
+                query: cicatrix.core.QueryId { name: "seed", version: 1u32 },
+                key: cicatrix.core.fingerprint_str(std.text.show(i)),
+            }
+            match cicatrix.memo.Table.peek(t, s) {
+                .Some(e) => assert e.value == cicatrix.core.encode_u64(i),
+                .None => assert false,
+            }
+        }
+    }
+}

@@ -188,3 +188,12 @@ edit pass (4.34 ms at load 7.7 vs salsa 8.02 ms at load 14 — a lower load flat
 so the direction is right but the margin is not exact), and still behind on B1 warm hits (~145 ns vs
 ~8 ns) where the owned-`Value` return and the slot probe cost remain. The cycle row is unchanged:
 `Error.Cycle` in ~70 µs vs a salsa panic.
+
+## B1 probe lane (flat hot table) — blocked by shared-host load (2026-12-29)
+
+The B1 probe lane (flat open-addressed `memo.Table`, flat per-shard key index, row-kind
+and u64 key cached in `IndexRow`, `Snapshot.get*` reaching the top hit path without
+building a `QueryId` or scanning `defs`) landed on branch `lane/b1probe`. The shared host
+never showed a 1-minute load below 8 during the lane window (10.0–17.9 across 12:16–13:39
+CET), so no new B1/B4 number is published here; see `docs/internal/b1-probe.md` for the
+change, invariant tests and the rerun commands.

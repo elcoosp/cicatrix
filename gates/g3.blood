@@ -695,3 +695,80 @@ test "gate G3: Snapshot.revision equals the runtime revision at issue" {
         assert cicatrix.engine.Snapshot.revision(snap) == cicatrix.engine.Runtime.revision(rt)
     }
 }
+
+test "gate G3: a snapshot taken before a query is declared rejects that query on the hit path" {
+    provide { std.sys.MemFs } {
+        let rt = cicatrix.engine.Runtime.new(cicatrix.engine.Options {})?
+        defer close_rt(move rt)
+        let input = cicatrix.engine.Runtime.input(mut rt, input_spec("in"))?
+        let _ = cicatrix.engine.Runtime.set(mut rt, input, cicatrix.core.Key.from_str("k"), cicatrix.core.Value.from_u64(10u64))?
+        let snap_old = cicatrix.engine.Runtime.snapshot(rt)?
+        defer close_snap(move snap_old)
+        let _ = cicatrix.engine.Runtime.declare<Chain1>(mut rt)?
+        let snap_new = cicatrix.engine.Runtime.snapshot(rt)?
+        defer close_snap(move snap_new)
+        let v = cicatrix.engine.Snapshot.get<Chain1>(snap_new, cicatrix.core.Key.from_str("k"))?
+        assert as_u64_or(v, 0u64) == 11u64
+        let res: Result<cicatrix.core.Value, cicatrix.core.Error> = try {
+            Result.Ok(cicatrix.engine.Snapshot.get<Chain1>(snap_old, cicatrix.core.Key.from_str("k"))?)
+        } catch {
+            e => Result.Err(e)
+        }
+        match res {
+            .Err(cicatrix.core.Error.UnknownQuery { query }) => assert query.name == "q1",
+            _ => assert false,
+        }
+        let res_by: Result<cicatrix.core.Value, cicatrix.core.Error> = try {
+            Result.Ok(cicatrix.engine.Snapshot.get_by(snap_old, qid("q1"), cicatrix.core.Key.from_str("k"))?)
+        } catch {
+            e => Result.Err(e)
+        }
+        match res_by {
+            .Err(cicatrix.core.Error.UnknownQuery { query }) => assert query.name == "q1",
+            _ => assert false,
+        }
+    }
+}
+
+priv fn g3_seed_badvalue_store(dir: str) -> bool needs { std.sys.Fs } fails { cicatrix.core.Error } {
+    let rt1 = cicatrix.engine.Runtime.new(cicatrix.engine.Options { dir: dir.clone() })?
+    defer close_rt(move rt1)
+    let input1 = cicatrix.engine.Runtime.input(mut rt1, input_spec("in"))?
+    let _ = cicatrix.engine.Runtime.declare<Chain1>(mut rt1)?
+    let _ = cicatrix.engine.Runtime.set(mut rt1, input1, cicatrix.core.Key.from_str("k"), cicatrix.core.Value.from_u64(10u64))?
+    let snap1 = cicatrix.engine.Runtime.snapshot(rt1)?
+    defer close_snap(move snap1)
+    let v1 = cicatrix.engine.Snapshot.get<Chain1>(snap1, cicatrix.core.Key.from_str("k"))?
+    as_u64_or(v1, 0u64) == 11u64
+}
+
+test "gate G3: a rejected set on a derived query does not poison a restored row as input" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp: std.r#test.TempDir = std.r#test.TempDir.with_prefix("cicatrix-g3-badvalue")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir: str = std.r#test.TempDir.path(tmp)
+        assert g3_seed_badvalue_store(dir)?
+
+        let rt2 = cicatrix.engine.Runtime.new(cicatrix.engine.Options { dir: dir.clone() })?
+        defer close_rt(move rt2)
+        let input2 = cicatrix.engine.Runtime.input(mut rt2, input_spec("in"))?
+        let _ = cicatrix.engine.Runtime.declare<Chain1>(mut rt2)?
+        let _ = cicatrix.engine.Runtime.set(mut rt2, input2, cicatrix.core.Key.from_str("k"), cicatrix.core.Value.from_u64(20u64))?
+        let res: Result<cicatrix.core.Stamp, cicatrix.core.Error> = try {
+            Result.Ok(cicatrix.engine.Runtime.set(mut rt2, qid("q1"), cicatrix.core.Key.from_str("k"), cicatrix.core.Value.from_u64(0u64))?)
+        } catch {
+            e => Result.Err(e)
+        }
+        match res {
+            .Err(cicatrix.core.Error.BadValue { query, why }) => {
+                assert query.name == "q1"
+                assert why.len() > 0u64
+            },
+            _ => assert false,
+        }
+        let snap2 = cicatrix.engine.Runtime.snapshot(rt2)?
+        defer close_snap(move snap2)
+        let v2 = cicatrix.engine.Snapshot.get<Chain1>(snap2, cicatrix.core.Key.from_str("k"))?
+        assert as_u64_or(v2, 0u64) == 21u64
+    }
+}
