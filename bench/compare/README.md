@@ -48,5 +48,5 @@ The program prints the individual timed passes (one discarded warm-up plus 5 tim
 - **B4 cold build.** salsa times its cold build; cicatrix's `B4Outcome` has no cold-time field, so
   no recorded cicatrix cold-build number exists to compare.
 - **Host load.** The salsa run was taken on a loaded shared host (load average ~50 on 10 cores,
-  see [evidence/BENCH-vs-salsa.md](../../evidence/BENCH-vs-salsa.md)); the recorded cicatrix
+  see [docs/internal/bench-vs-salsa.md](../../docs/internal/bench-vs-salsa.md)); the recorded cicatrix
   numbers are quiet-host. Salsa's numbers are therefore pessimistic, not optimistic.

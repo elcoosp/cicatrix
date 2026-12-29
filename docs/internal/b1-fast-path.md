@@ -46,7 +46,7 @@ blood test -k 'gate G10' --release
 ```
 
 The B1 line reports `B1 entries=1000 hits=1000000 nanos=... per_hit_best=...`, compare against
-the baseline recorded in `evidence/BENCH-vs-salsa.md` (214 ns/hit median, 211 best).
+the baseline recorded in `docs/internal/bench-vs-salsa.md` (214 ns/hit median, 211 best).
 
 ## Upstream gaps
 

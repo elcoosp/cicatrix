@@ -169,16 +169,6 @@ passes after one warm-up; thresholds live in [slo.toml](slo.toml), the harness i
 | B6 | restore: 10000 entries, 1000 roots | ≤ 300 ms, ≤ 1 % executions | 24.1 ms, 0 executions |
 | B7 | cycle detection: depth 100 | ≤ 300 µs | 69 µs |
 
-### Versus salsa
-
-A head-to-head against salsa 0.29.0 (the incremental engine behind rust-analyzer), built from a
-pinned Cargo project in [bench/compare/salsa/](bench/compare/salsa/), is recorded in
-[evidence/BENCH-vs-salsa.md](evidence/BENCH-vs-salsa.md) with exact commands, versions, both
-directions of the table and the places the comparison is not apples-to-apples. On the same Mac
-mini, salsa wins the warm-hit cost (38.5 vs 214 ns/hit) and the B4 edit pass (8.1 vs 205 ms,
-both re-executing exactly 100 of 100 000 nodes); cicatrix wins the cycle case (Error.Cycle in
-~70 µs vs a salsa panic).
-
 Budgets derived from measurement are recorded as ADRs in [docs/decisions/](docs/decisions/):
 
 - [ADR-001-b1-hit-allocation-floor.md](docs/decisions/ADR-001-b1-hit-allocation-floor.md) — the hit path allocates exactly one block: the returned `Value`.
