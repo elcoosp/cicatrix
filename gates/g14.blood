@@ -1091,6 +1091,25 @@ test "gate G14: editing the base of a 1000-deep chain recomputes the whole chain
     }
 }
 
+test "gate G14: a 2000-deep chain is bounded by memory and recomputes after an edit" {
+    provide { std.sys.MemFs } {
+        let rt = cicatrix.engine.Runtime.new(cicatrix.engine.Options {})?
+        defer close14_rt(move rt)
+        assert g14_input(mut rt, "g14_deep_in")
+        assert g14_declare<G14Deep>(mut rt)
+        assert g14_set_u64(mut rt, "g14_deep_in", 0u64, 1u64)
+        let v = g14_get_u64_rt(rt, q14("g14_deep"), cicatrix.core.Key.from_u64(2000u64))
+        let execs_cold = cicatrix.engine.Runtime.stats(rt).executions
+        assert v == 2001u64
+        assert execs_cold == 2001u64
+        assert g14_set_u64(mut rt, "g14_deep_in", 0u64, 7u64)
+        let edited = g14_get_u64_rt(rt, q14("g14_deep"), cicatrix.core.Key.from_u64(2000u64))
+        let execs_after = cicatrix.engine.Runtime.stats(rt).executions
+        assert edited == 2007u64
+        assert execs_after == 4002u64
+    }
+}
+
 test "gate G14: an empty key and the empty-value payload both round-trip" {
     provide { std.sys.MemFs } {
         let rt = cicatrix.engine.Runtime.new(cicatrix.engine.Options {})?
