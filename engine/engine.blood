@@ -1806,6 +1806,10 @@ priv fn deep_step(
 
 /// Runs the validation worklist until the root frame completes. Each level lives on the heap
 /// `stack`, so validation depth is bounded by memory rather than the native call stack.
+/// Depth cap for the iterative validation worklist: past it, validation gives up and asks for a
+/// recompute so a cyclic restored dep graph terminates.
+priv const VAL_MAX_DEPTH: u64 = 4096u64
+
 priv fn val_run(
     world: std.sync.Shared<World>,
     ctx: std.sync.Shared<std.sync.Mutex<ExecCtx>>,
@@ -1843,6 +1847,12 @@ priv fn val_run(
                 sp = sp + 1u64
             },
             .Descend { frame, child } => {
+                // A forged or corrupt durable record can carry a cyclic dep graph; the restored
+                // walk has no cycle check of its own, so it is bounded and falls back to a
+                // recompute (which hits the engine's real cycle detection) past the cap.
+                if sp >= VAL_MAX_DEPTH {
+                    return ValDone.Slot { state: SlotState.Exec }
+                }
                 if sp < stack.len() { stack[sp] = frame } else { stack.push(frame) }
                 sp = sp + 1u64
                 if sp < stack.len() { stack[sp] = child } else { stack.push(child) }
