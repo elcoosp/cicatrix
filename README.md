@@ -1,3 +1,5 @@
+[![BloodPkg](https://bloodpkg.org/badge/elcoosp/cicatrix.svg)](https://bloodpkg.org/pkg/elcoosp/cicatrix/)
+
 <div align="center">
   <img src="https://cdn.jsdelivr.net/gh/elcoosp/cicatrix@main/docs/logo.png" alt="cicatrix Logo" width="300"/>
   <p>
