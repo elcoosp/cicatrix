@@ -197,3 +197,19 @@ building a `QueryId` or scanning `defs`) landed on branch `lane/b1probe`. The sh
 never showed a 1-minute load below 8 during the lane window (10.0–17.9 across 12:16–13:39
 CET), so no new B1/B4 number is published here; see `docs/internal/b1-probe.md` for the
 change, invariant tests and the rerun commands.
+
+## ABBA interleaved comparison after lane/b1probe (main d9b7efd)
+
+Crew rule: comparative runs are allowed under load when interleaved A,B,B,A with at least 5 pairs and
+the load recorded. Load observed 9.39–9.78 during the whole run (raw log kept in the thread scratch,
+`abba.log`). Each pass: salsa 0.29.0 harness (5 timed passes, median of them) and the cicatrix probe
+(`b1_warm` / `b4_edit`, median of 8 passes). 5 pairs = 10 samples per side.
+
+| Axis | cicatrix | salsa | winner |
+|---|---:|---:|---|
+| B1 warm hit (median ns/hit) | **99** (samples 93–115) | 6.1 (5.3–8.2) | salsa ~16× |
+| B4 edit pass on 100 000 nodes (median ms) | **4.82** (3.99–8.38) | 5.76 (5.53–6.39) | cicatrix ~1.19× |
+
+Both sides re-execute exactly 100 of 100 000 nodes on the B4 edit (verified in each pass).
+B1 moved 145 → 99 ns/hit with the flat open-addressed table, the flat shard index and the
+snapshot def cache; the remaining B1 cost is the slot probe and the owned `Value` return (ADR-001).
