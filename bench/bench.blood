@@ -60,6 +60,7 @@ pub struct B4Outcome {
     pub edit_executions: u64
     pub same_value: bool
     pub nanos: u64
+    pub cold_nanos: u64
 }
 
 /// The structural outcome of B5 (8 independent chains, 8 fibers vs 1 fiber). `serial_nanos` and
@@ -418,11 +419,13 @@ pub fn b4_edit() -> B4Outcome needs { std.sys.Fs } fails { cicatrix.core.Error }
     }
     let snap: cicatrix.engine.Snapshot = cicatrix.engine.Runtime.snapshot(rt)?
     defer close_snap(move snap)
+    let cold_start: u64 = std.perf.now_ns()
     for c in 0..B4_CHAINS {
         for i in 0..B4_CHAIN_LEN {
             let _ = cicatrix.engine.Snapshot.get<B4Query>(snap, b4_key(c, i))?
         }
     }
+    let cold_elapsed: u64 = std.perf.now_ns() - cold_start
     let cold: u64 = cicatrix.engine.Runtime.stats(rt).executions
     let root_before_v = cicatrix.engine.Snapshot.get<B4Query>(snap, b4_key(0u64, B4_CHAIN_LEN - 1u64))?
     let root_before: u64 = as_u64(root_before_v, 0u64)
@@ -445,6 +448,7 @@ pub fn b4_edit() -> B4Outcome needs { std.sys.Fs } fails { cicatrix.core.Error }
         edit_executions: edit_executions,
         same_value: root_before == root_after,
         nanos: elapsed,
+        cold_nanos: cold_elapsed,
     }
 }
 
@@ -861,7 +865,7 @@ pub fn diagnostics() -> str needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } f
     lines.push("B3 nodes=${b3.nodes} cold_executions=${b3.cold_executions} edit_executions=${b3.edit_executions} cutoffs=${b3.cutoffs} before=${b3.value_before} after=${b3.value_after} nanos=${b3.nanos}")
     let b4: B4Outcome = b4_edit()?
     let b4_permille: u64 = if b4.cold_executions == 0u64 { 0u64 } else { b4.edit_executions * 1000u64 / b4.cold_executions }
-    lines.push("B4 nodes=${b4.nodes} roots=${b4.roots} cold_executions=${b4.cold_executions} edit_executions=${b4.edit_executions} edit_permille=$b4_permille nanos=${b4.nanos}")
+    lines.push("B4 nodes=${b4.nodes} roots=${b4.roots} cold_executions=${b4.cold_executions} edit_executions=${b4.edit_executions} edit_permille=$b4_permille nanos=${b4.nanos} cold_nanos=${b4.cold_nanos}")
     let b5: B5Outcome = b5_parallel()?
     lines.push("B5 serial_nanos=${b5.serial_nanos} parallel_nanos=${b5.parallel_nanos} speedup_milli=${b5.speedup_milli_median} serial_nanos_best=${b5.serial_nanos_best} parallel_nanos_best=${b5.parallel_nanos_best} speedup_best=${b5.speedup_milli_best} speedup_min=${b5.speedup_milli_min} speedup_median=${b5.speedup_milli_median} speedup_max=${b5.speedup_milli_max} matched=${b5.matched}")
     let b6: B6Outcome = b6_restore()?
