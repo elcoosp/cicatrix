@@ -31,7 +31,7 @@ around it only if the row can still meet its gate.
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
-blood --version            # must be >= v0.0.26
+blood --version            # must be >= v0.0.28
 blood guide                # language overview
 blood guide language       # types, generics, traits, ownership
 blood guide concurrency    # Tasks, Mutex, Channel, cancellation
@@ -60,7 +60,7 @@ blood check && blood lint  # finish gate, once at the end
   instead of hand-written impls, `///` only for contracts the signature cannot state. Test titles are
   sentences. One `assert` per fact.
 - No `@deprecated`, no legacy wrappers, no compat shims — pre-1.0, delete the old path.
-- Recall Blood 0.0.26 idioms: `let` is mutable (no `let mut`), `.len()` not `.len`, `str` has no
+- Recall Blood 0.0.28 idioms: `let` is mutable (no `let mut`), `.len()` not `.len`, `str` has no
   `.as_bytes()` (`std.bytes.of_str(s)`), `Vec.pop()` fails `NotFound`, a `for` element borrows the `Vec`
   (use `.clone()` to keep it), parameters are read borrows unless `move`.
 

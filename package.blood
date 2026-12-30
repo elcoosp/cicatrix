@@ -7,5 +7,5 @@ Package {
     entry: "cicatrix.cli.main"
     caps: [.Fs]
     test_caps: [.Clock, .Env, .Fs, .Scheduler, .Stdio]
-    deps: [Dep { name: "thrombin", source: .Git { url: "https://github.com/elcoosp/thrombin", tag: "v0.1.0", path: "thrombin" } }]
+    deps: [Dep { name: "thrombin", source: .Git { url: "https://github.com/elcoosp/thrombin", tag: "v0.2.0", path: "thrombin" } }]
 }

@@ -3,6 +3,14 @@
 All notable changes to cicatrix. Versions follow the versions of the workspace packages; the
 `0.1.0` line is the first public cut.
 
+## [Unreleased]
+
+### Changed
+
+- Moved to **Blood 0.0.28**: workspace toolchain pin, `Grant` entries now carry their `source`,
+  coag bumped to **v0.2.7** (and the transitive `coag.cov` grant added), thrombin bumped to
+  **v0.2.0**, G25's pin assertion updated, CI installs 0.0.28.
+
 ## [0.1.1] — 2026-12-28
 
 ### Fixed

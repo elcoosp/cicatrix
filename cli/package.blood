@@ -8,7 +8,7 @@ Package {
         Dep { name: "cicatrix.memo" },
         Dep { name: "cicatrix.disk", caps: [.Fs] },
         Dep { name: "cicatrix.obs" },
-        Dep { name: "thrombin", source: .Git { url: "https://github.com/elcoosp/thrombin", tag: "v0.1.0", path: "thrombin" } }
+        Dep { name: "thrombin", source: .Git { url: "https://github.com/elcoosp/thrombin", tag: "v0.2.0", path: "thrombin" } }
     ]
     caps: [.Fs, .Env, .Stdio]
     test_caps: [.Clock, .Env, .Fs, .Scheduler, .Stdio]

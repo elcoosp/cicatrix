@@ -3,10 +3,10 @@ Lock {
     LockedDep {
       name: "coag.campaign"
       url: "https://github.com/elcoosp/coag.git"
-      version: "0.1.0"
-      ref: "refs/tags/v0.1.1"
-      commit: "de60d4c096b4d5224091556265917881773c158a"
-      hash: "blake3:786635adb7aba32867e9f6c200ef648dd4b4b4e75eba7bd6b8c776934d43096f"
+      version: "0.2.7"
+      ref: "refs/tags/v0.2.7"
+      commit: "494db24982ea422d1a8040d2bcd4b304865bed74"
+      hash: "blake3:6110215be9130408b6bd0e0553843c435962d3eadcb56554097b4c38a60f57a8"
       path: "campaign"
       deps: ["coag.corpus", "coag.cov", "coag.fit", "coag.report", "verify"]
       caps: [.Clock, .Env, .Fs, .Scheduler]
@@ -14,28 +14,29 @@ Lock {
     LockedDep {
       name: "coag.corpus"
       url: "https://github.com/elcoosp/coag.git"
-      version: "0.1.0"
-      ref: "refs/tags/v0.1.1"
-      commit: "de60d4c096b4d5224091556265917881773c158a"
-      hash: "blake3:b3f72dece25d2de3075bd07361e830d0e0ffb29d0ffd7f0f82ca970b1783e8df"
+      version: "0.2.7"
+      ref: "refs/tags/v0.2.7"
+      commit: "494db24982ea422d1a8040d2bcd4b304865bed74"
+      hash: "blake3:f640e5fc57a18f5a98fe60822e8d248ef994d19e5a86cb45fb17203c8b9bde99"
       path: "corpus"
       caps: [.Fs]
     }
     LockedDep {
       name: "coag.cov"
       url: "https://github.com/elcoosp/coag.git"
-      version: "0.1.0"
-      commit: "de60d4c096b4d5224091556265917881773c158a"
-      hash: "blake3:657a08b45a469c955c5810259aad4889e632393c2356b59083738eb8d050f2cd"
+      version: "0.2.7"
+      commit: "494db24982ea422d1a8040d2bcd4b304865bed74"
+      hash: "blake3:bf866aec7e1138d659c6297af53bb151785ae0fa644aa209e1b64eb75ec29cb5"
       path: "cov"
-      deps: ["verify"]
+      deps: ["coag.corpus", "verify"]
+      caps: [.Fs]
     }
     LockedDep {
       name: "coag.fit"
       url: "https://github.com/elcoosp/coag.git"
-      version: "0.1.0"
-      commit: "de60d4c096b4d5224091556265917881773c158a"
-      hash: "blake3:7b1e67ac69e6b251b0b12413630cf6e6ad80b1ecbb26a00b8517d386494c4761"
+      version: "0.2.7"
+      commit: "494db24982ea422d1a8040d2bcd4b304865bed74"
+      hash: "blake3:9464dc83ed106ed3f353847d1fd8f71fee2d50032ef064c3f4092a1db3e29a96"
       path: "fit"
       deps: ["coag.corpus", "coag.cov"]
       caps: [.Fs]
@@ -43,29 +44,29 @@ Lock {
     LockedDep {
       name: "coag.report"
       url: "https://github.com/elcoosp/coag.git"
-      version: "0.1.0"
-      ref: "refs/tags/v0.1.1"
-      commit: "de60d4c096b4d5224091556265917881773c158a"
-      hash: "blake3:4d0d300c775bcbb00e5aec0ba98bfa7ae32d0e53964a0df9d18db7a9c6c633e8"
+      version: "0.2.7"
+      ref: "refs/tags/v0.2.7"
+      commit: "494db24982ea422d1a8040d2bcd4b304865bed74"
+      hash: "blake3:1b1a3701bf6ce576ccecff3ca7c06468f2ad7c3ea3cb989b5c909b0ab377a1fd"
       path: "report"
       caps: [.Fs]
     }
     LockedDep {
       name: "thrombin"
       url: "https://github.com/elcoosp/thrombin"
-      version: "0.1.0"
-      ref: "refs/tags/v0.1.0"
-      commit: "1a7af132ccdcabc65f07e1fe7132623f0f6fa629"
-      hash: "blake3:1002e04bf59d5e60cfb4eb7cdb13ef70d93b26460663d6a5eef6df1043a877d7"
+      version: "0.2.0"
+      ref: "refs/tags/v0.2.0"
+      commit: "2f13c7e89d2b90450eec946b2ef8da31e558081e"
+      hash: "blake3:a527a7600579c5c99170ac28809fad4bd810fceb7e99335acdd8b0e2cb8c23e0"
       path: "thrombin"
     }
     LockedDep {
       name: "verify"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.0.26"
-      commit: "5e39bf1df33b6f948a10ad29dc8060682bf0233d"
-      hash: "blake3:d25cf4bb535f147a3b9029e4cf117ea87a2aa94edfaf9d0b1d82c877823243f1"
+      ref: "refs/tags/v0.0.28"
+      commit: "c3b7430d145ebedb7248e0b92a86780d14c8c211"
+      hash: "blake3:11a28cbf2cb3c2915410378eaa02fb52e521b58189988a679ef5468294e0ca1f"
       path: "pkg/verify"
     }
   ]
