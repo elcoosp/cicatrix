@@ -47,6 +47,22 @@ development host:
 blood test -k 'gate G10' --release --timeout=900
 ```
 
+## TLA+ model gate (TLA1)
+
+`specs/cicatrix_engine.tla` models the memo fetch/validate/execute algorithm and pins invariants
+I4/I5/I6/I13/I14. `tools/tla/gate.sh` runs the main config (must hold) and three mutant configs
+(each must produce a counterexample); the last run wrote `gates/TLA1.json`:
+
+```
+tla gate: main               ok        10071 states generated, 1722 distinct
+tla gate: mutant-skipvalidate violation 314 states generated, 112 distinct
+tla gate: mutant-cutoff      violation 582 states generated, 199 distinct
+tla gate: mutant-noflight    violation 36 states generated, 23 distinct
+```
+
+Run it with `tools/tla/gate.sh --json gates/TLA1.json` (sTLA+ v1.14.0, macOS arm64 binary pinned
+by sha256 in `tools/tla/tlc.sh`). Details in [docs/tla-model.md](tla-model.md) and `inv.toml`.
+
 ## Known limits
 
 - The event ring keeps only the last `event_capacity` events.

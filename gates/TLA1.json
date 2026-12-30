@@ -1,6 +1,6 @@
 {
   "gate": "TLA",
-  "date": "2026-12-30",
+  "date": "2026-12-31",
   "tool": "sTLA+ 21.0.13",
   "manifest": "specs/tla.runs",
   "runs": [
