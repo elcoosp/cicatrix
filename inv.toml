@@ -1,0 +1,65 @@
+# cicatrix invariant registry — proof-first contract (ARCHITECTURE.md §3).
+# One [[inv]] per invariant. tier = current enforcement; target = ratchet goal (only lowers).
+# status: stated | modeled | enforced | proven. justification is REQUIRED when tier == "T4".
+# The entries below are the invariants modelled by specs/cicatrix_engine.tla and checked
+# by tools/tla/gate.sh (gates/TLA1.json).
+
+[[inv]]
+id = "I4"
+statement = "Fresh means answerable: verified_at == revision implies the memo value is the value the query would compute at the snapshot revision; a snapshot read never returns a stale value after an input change."
+tier = "T3"
+target = "T3"
+mechanism = "TLC model specs/cicatrix_engine.tla (actions WriteInput, ReadInput, FreshHit, ValidateReuse, BeginExec, FinishExec, Evict; invariants InputsCurrent, FreshAnswerable, ReadCorrect) over inputs A,B and chain Q1=f(A), Q2=g(Q1,B)"
+artifact = "specs/cicatrix_engine.tla; specs/cicatrix_engine.cfg; specs/tla.runs; gates/TLA1.json; docs/tla-model.md"
+artifact_hash = ""
+gate = "TLA1"
+status = "enforced"
+justification = ""
+
+[[inv]]
+id = "I5"
+statement = "Validation ends in fresh or execute: a returned value leaves its entry with verified_at == snapshot.revision."
+tier = "T3"
+target = "T3"
+mechanism = "TLC model specs/cicatrix_engine.tla (ValidateReuse stamps verified_at = rev, FinishExec stores verified_at = rev, FreshHit reads verified_at = rev; invariant ReturnFresh)"
+artifact = "specs/cicatrix_engine.tla; specs/cicatrix_engine.cfg; specs/tla.runs; gates/TLA1.json; docs/tla-model.md"
+artifact_hash = ""
+gate = "TLA1"
+status = "enforced"
+justification = ""
+
+[[inv]]
+id = "I6"
+statement = "Early cutoff: if a recomputed value's fingerprint equals the previous value_fp, changed_at is unchanged and the entry is marked verified at the new revision instead; otherwise changed_at advances."
+tier = "T3"
+target = "T3"
+mechanism = "TLC model specs/cicatrix_engine.tla (FinishExec CutoffCheck guard; invariant StampMeaning) plus mutant-cutoff.cfg proving TLC catches a changed value keeping the old changed_at"
+artifact = "specs/cicatrix_engine.tla; specs/cicatrix_engine.cfg; specs/cicatrix_engine-mutant-cutoff.cfg; specs/tla.runs; gates/TLA1.json; docs/tla-model.md"
+artifact_hash = ""
+gate = "TLA1"
+status = "enforced"
+justification = ""
+
+[[inv]]
+id = "I13"
+statement = "Single flight: for a given revision and slot, compute runs at most once across concurrent snapshots; other callers wait and read the memo."
+tier = "T3"
+target = "T3"
+mechanism = "TLC model specs/cicatrix_engine.tla (BeginExec/FinishExec in-flight counter and FlightGuard; invariant SingleFlight) plus mutant-noflight.cfg proving TLC catches a concurrent second execution"
+artifact = "specs/cicatrix_engine.tla; specs/cicatrix_engine.cfg; specs/cicatrix_engine-mutant-noflight.cfg; specs/tla.runs; gates/TLA1.json; docs/tla-model.md"
+artifact_hash = ""
+gate = "TLA1"
+status = "enforced"
+justification = ""
+
+[[inv]]
+id = "I14"
+statement = "Eviction never loses correctness: dropping any entry is invisible to the values returned; only executions and stats change."
+tier = "T3"
+target = "T3"
+mechanism = "TLC model specs/cicatrix_engine.tla (Evict action removes a derived entry between reads; FreshAnswerable, ReadCorrect and StampMeaning are checked across every eviction interleaving)"
+artifact = "specs/cicatrix_engine.tla; specs/cicatrix_engine.cfg; specs/tla.runs; gates/TLA1.json; docs/tla-model.md"
+artifact_hash = ""
+gate = "TLA1"
+status = "enforced"
+justification = ""

@@ -1,0 +1,15 @@
+{
+  "gate": "TLA",
+  "date": "2026-12-30",
+  "tool": "sTLA+ 21.0.13",
+  "manifest": "/Users/adm/.capy/work/wt-cicatrix-tla/specs/tla.runs",
+  "runs": [
+    { "name": "main", "model": "specs/cicatrix_engine.tla", "config": "specs/cicatrix_engine.cfg", "expect": "ok", "states_generated": 10071, "distinct_states": 1722, "status": "passed" },
+    { "name": "mutant-skipvalidate", "model": "specs/cicatrix_engine.tla", "config": "specs/cicatrix_engine-mutant-skipvalidate.cfg", "expect": "violation", "states_generated": 314, "distinct_states": 112, "status": "passed" },
+    { "name": "mutant-cutoff", "model": "specs/cicatrix_engine.tla", "config": "specs/cicatrix_engine-mutant-cutoff.cfg", "expect": "violation", "states_generated": 582, "distinct_states": 199, "status": "passed" },
+    { "name": "mutant-noflight", "model": "specs/cicatrix_engine.tla", "config": "specs/cicatrix_engine-mutant-noflight.cfg", "expect": "violation", "states_generated": 36, "distinct_states": 23, "status": "passed" }
+  ],
+  "ok_runs": 1,
+  "violation_runs": 3,
+  "status": "green"
+}

@@ -1,0 +1,8 @@
+# specs/tla.runs — name  model  config  expect(ok|violation)
+# Main config proves the model; each mutant config weakens one guard and must
+# produce a counterexample (sensitivity proof).  See docs/tla-model.md.
+
+main                specs/cicatrix_engine.tla  specs/cicatrix_engine.cfg                       ok
+mutant-skipvalidate specs/cicatrix_engine.tla  specs/cicatrix_engine-mutant-skipvalidate.cfg  violation
+mutant-cutoff       specs/cicatrix_engine.tla  specs/cicatrix_engine-mutant-cutoff.cfg        violation
+mutant-noflight     specs/cicatrix_engine.tla  specs/cicatrix_engine-mutant-noflight.cfg      violation
