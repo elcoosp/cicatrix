@@ -106,14 +106,15 @@ done < "$MANIFEST"
 [[ "$failures" -eq 0 ]] || fail "$failures run(s) did not have their expected verdict"
 
 if [[ -n "$JSON" ]]; then
-  mkdir -p "$(dirname "$ROOT/$JSON")"
-  out="$ROOT/$JSON"
+  out="$JSON"; [[ "$JSON" = /* ]] || out="$ROOT/$JSON"
+  mkdir -p "$(dirname "$out")"
+  manifest_shown="${MANIFEST#"$ROOT"/}"
   {
     printf '{\n'
     printf '  "gate": "TLA",\n'
     printf '  "date": "%s",\n' "$(date +%Y-%m-%d)"
     printf '  "tool": "%s",\n' "$("$TLC" --version 2>/dev/null | head -1 | tr -d '\n' | sed 's/"/\\"/g' || echo unknown)"
-    printf '  "manifest": "%s",\n' "$MANIFEST"
+    printf '  "manifest": "%s",\n' "$manifest_shown"
     printf '  "runs": [\n'
     n=0
     for r in "${runs[@]}"; do

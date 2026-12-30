@@ -2,7 +2,7 @@
   "gate": "TLA",
   "date": "2026-12-30",
   "tool": "sTLA+ 21.0.13",
-  "manifest": "/Users/adm/.capy/work/wt-cicatrix-tla/specs/tla.runs",
+  "manifest": "specs/tla.runs",
   "runs": [
     { "name": "main", "model": "specs/cicatrix_engine.tla", "config": "specs/cicatrix_engine.cfg", "expect": "ok", "states_generated": 10071, "distinct_states": 1722, "status": "passed" },
     { "name": "mutant-skipvalidate", "model": "specs/cicatrix_engine.tla", "config": "specs/cicatrix_engine-mutant-skipvalidate.cfg", "expect": "violation", "states_generated": 314, "distinct_states": 112, "status": "passed" },
