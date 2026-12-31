@@ -2451,7 +2451,6 @@ priv fn top_cell_d(
                                         return TopCell.Hit { value: value }
                                     }
                                     let slot: cicatrix.core.Slot = r.slot.clone()
-                                    d.st.hits = d.st.hits + 1u64
                                     return TopCell.Miss { slot: slot }
                                 },
                                 .None => {

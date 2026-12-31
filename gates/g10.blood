@@ -379,3 +379,41 @@ test "gate G10: an undeclared query never resolves through the declared hit path
         assert as10_u64(again, 0u64) == 42u64
     }
 }
+
+@derive(Copy)
+priv struct RVConstQ {}
+impl cicatrix.engine.Query for RVConstQ {
+    fn spec() -> cicatrix.core.Spec {
+        cicatrix.core.Spec { name: "rv_const_q", version: 1u32, kind: .Derived, durability: .Low }
+    }
+    fn compute(db: cicatrix.engine.Db, key: cicatrix.core.Key) -> cicatrix.core.Value fails { cicatrix.core.Error } {
+        let _ = db
+        let _ = key
+        cicatrix.core.Value.from_u64(42u64)
+    }
+}
+
+test "gate G10: a stale cached entry that is re-executed counts an execution, never a hit" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let rt: cicatrix.engine.Runtime = cicatrix.engine.Runtime.new(cicatrix.engine.Options {})?
+        defer g10_close_rt(move rt)
+        let input: cicatrix.core.QueryId = cicatrix.engine.Runtime.input(mut rt, cicatrix.core.Spec {
+            name: "rv_const_in", version: 1u32, kind: .Input, durability: .Low,
+        })?
+        let _ = cicatrix.engine.Runtime.declare<RVConstQ>(mut rt)?
+        let _ = cicatrix.engine.Runtime.set(mut rt, input, cicatrix.core.Key.from_u64(0u64), cicatrix.core.Value.from_u64(1u64))?
+        let s1: cicatrix.engine.Snapshot = cicatrix.engine.Runtime.snapshot(rt)?
+        defer cicatrix.engine.Snapshot.close(move s1)
+        let v1 = cicatrix.engine.Snapshot.get_u64<RVConstQ>(s1, 0u64)?
+        assert as10_u64(v1, 0u64) == 42u64
+        let before: cicatrix.obs.Stats = cicatrix.engine.Runtime.stats(rt)
+        let _ = cicatrix.engine.Runtime.set(mut rt, input, cicatrix.core.Key.from_u64(1u64), cicatrix.core.Value.from_u64(2u64))?
+        let s2: cicatrix.engine.Snapshot = cicatrix.engine.Runtime.snapshot(rt)?
+        defer cicatrix.engine.Snapshot.close(move s2)
+        let v2 = cicatrix.engine.Snapshot.get_u64<RVConstQ>(s2, 0u64)?
+        assert as10_u64(v2, 0u64) == 42u64
+        let after: cicatrix.obs.Stats = cicatrix.engine.Runtime.stats(rt)
+        assert after.executions == before.executions + 1u64
+        assert after.hits == before.hits
+    }
+}
