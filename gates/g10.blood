@@ -331,3 +331,51 @@ test "gate G10: B1 u64 hits stay coherent across index re-sets and snapshot revi
         assert after.hits - before.hits == 256u64
     }
 }
+
+// A query that is never declared in the runtime below.
+@derive(Copy)
+priv struct G10Undeclared {}
+impl cicatrix.engine.Query for G10Undeclared {
+    fn spec() -> cicatrix.core.Spec {
+        cicatrix.core.Spec { name: "g10_never_declared", version: 1u32, kind: .Derived, durability: .Low }
+    }
+    fn compute(db: cicatrix.engine.Db, key: cicatrix.core.Key) -> cicatrix.core.Value fails { cicatrix.core.Error } {
+        cicatrix.core.Value.from_u64(0u64)
+    }
+}
+
+test "gate G10: an undeclared query never resolves through the declared hit path" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let rt: cicatrix.engine.Runtime = cicatrix.engine.Runtime.new(cicatrix.engine.Options {})?
+        defer g10_close_rt(move rt)
+        let input: cicatrix.core.QueryId = cicatrix.engine.Runtime.input(mut rt, cicatrix.core.Spec {
+            name: "g10_in", version: 1u32, kind: .Input, durability: .Low,
+        })?
+        let _ = cicatrix.engine.Runtime.declare<G10Q>(mut rt)?
+        let _ = cicatrix.engine.Runtime.set(mut rt, input, cicatrix.core.Key.from_u64(3u64), cicatrix.core.Value.from_u64(41u64))?
+        let snap: cicatrix.engine.Snapshot = cicatrix.engine.Runtime.snapshot(rt)?
+        defer g10_close_snap(move snap)
+        let declared = cicatrix.engine.Snapshot.get_u64<G10Q>(snap, 3u64)?
+        assert as10_u64(declared, 0u64) == 42u64
+        let ghost: Result<cicatrix.core.Value, cicatrix.core.Error> = try {
+            Result.Ok(cicatrix.engine.Snapshot.get_by(snap, cicatrix.core.QueryId { name: "g10_ghost", version: 1u32 }, cicatrix.core.Key.from_u64(3u64))?)
+        } catch {
+            e => Result.Err(e)
+        }
+        match ghost {
+            .Err(cicatrix.core.Error.UnknownQuery { query }) => assert query.name == "g10_ghost",
+            _ => assert false,
+        }
+        let unknown: Result<cicatrix.core.Value, cicatrix.core.Error> = try {
+            Result.Ok(cicatrix.engine.Snapshot.get<G10Undeclared>(snap, cicatrix.core.Key.from_u64(3u64))?)
+        } catch {
+            e => Result.Err(e)
+        }
+        match unknown {
+            .Err(cicatrix.core.Error.UnknownQuery { query }) => assert query.name == "g10_never_declared",
+            _ => assert false,
+        }
+        let again = cicatrix.engine.Snapshot.get_u64<G10Q>(snap, 3u64)?
+        assert as10_u64(again, 0u64) == 42u64
+    }
+}
