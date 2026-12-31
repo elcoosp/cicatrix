@@ -3,6 +3,34 @@
 All notable changes to cicatrix. Versions follow the versions of the workspace packages; the
 `0.1.0` line is the first public cut.
 
+## [0.2.0] — 2027-01-01
+
+Performance, correctness and proof work after 0.1.1.
+
+### Performance (measured; salsa 0.29.0 head-to-head in docs/internal/bench-vs-salsa.md)
+
+- B1 warm hit: 214 ns/hit → ~99 ns/hit quiet-host (ABBA: 0.65× then 0.896× of the previous commit
+  on loaded hosts): flat open-addressed memo table with stable entry ids and generations, flat
+  per-shard index, per-snapshot def table, \`get_u64\` integer-key fast path, word-at-a-time cell
+  hash, direct top-cell walk, exact-size value copy. One owned \`Value\` per hit (ADR-001) unchanged.
+- B4 edit pass on 100 000 nodes: 205 ms → ~4.8 ms, 100 re-executions (transitive-input bloom,
+  ADR-008) — faster than salsa 0.29.0 (5.76 ms) in the same interleaved run.
+
+### Fixed
+
+- Release-mode stack overflow on 1000-deep chains: validation is an explicit heap worklist.
+- A forged cyclic restored dep record no longer loops (depth cap → recompute), and a capped walk
+  recomputes instead of failing.
+- A stale cached entry that re-executes counts an execution, never a hit.
+- \`Table.clear()\` no longer lets an \`(id, gen)\` handle cached before it resolve after it.
+- Packaging: the \`cicatrix\` facade lives in \`facade/\` so external repos can depend on subpackages.
+
+### Proof
+
+- \`specs/cicatrix_engine.tla\` + \`tools/tla/gate.sh\` (gate TLA1): main config 10071 states, three
+  mutants violate; \`inv.toml\` invariant registry.
+- Toolchain moved to Blood 0.0.29; lint advices 166 → 158.
+
 ## [Unreleased]
 
 ### Changed

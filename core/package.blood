@@ -1,6 +1,6 @@
 Package {
     name: "cicatrix.core"
-    version: "0.1.0"
+    version: "0.2.0"
     deps: [Dep { name: "thrombin", source: .Git { url: "https://github.com/elcoosp/thrombin", tag: "v0.2.0", path: "thrombin" } }]
     caps: []
     test_caps: [.Clock, .Env, .Fs, .Scheduler, .Stdio]

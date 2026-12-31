@@ -3,7 +3,7 @@
 // in the `cicatrix` package under `facade/`; no package depends on this root.
 Package {
     name: "cicatrix.root"
-    version: "0.1.0"
+    version: "0.2.0"
     entry: "cicatrix.cli.main"
     caps: [.Fs]
     test_caps: [.Clock, .Env, .Fs, .Scheduler, .Stdio]

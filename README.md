@@ -6,7 +6,7 @@
   </p>
   <p>
     <a href="https://github.com/elcoosp/cicatrix/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/elcoosp/cicatrix/ci.yml?style=flat-square&label=ci" alt="CI status"/></a>
-    <a href="cicatrix.blood"><img src="https://img.shields.io/badge/version-0.1.0-blue?style=flat-square" alt="Version 0.1.0"/></a>
+    <a href="cicatrix.blood"><img src="https://img.shields.io/badge/version-0.2.0-blue?style=flat-square" alt="Version 0.2.0"/></a>
     <a href="LICENSE-MIT"><img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue?style=flat-square" alt="License: MIT OR Apache-2.0"/></a>
     <a href="workspace.blood"><img src="https://img.shields.io/badge/blood-0.0.29-B3122E?style=flat-square" alt="Blood toolchain 0.0.29"/></a>
     <a href="docs/STATUS.md"><img src="https://img.shields.io/badge/tests-328%20passing-brightgreen?style=flat-square" alt="Tests passing"/></a>
@@ -145,7 +145,7 @@ Built with `blood build cli -o cicatrix`; it reads a store directory and never b
 
 | Command | Output |
 |---|---|
-| `cicatrix version` | `cicatrix 0.1.0 format 1` |
+| `cicatrix version` | `cicatrix 0.2.0 format 1` |
 | `cicatrix inspect <dir>` | `empty`, or count / bytes / epoch / format |
 | `cicatrix list <dir> [--query Q] [--limit N]` | one line per entry |
 | `cicatrix verify <dir>` | `ok / corrupt / skipped`, exit 3 when anything is corrupt |
@@ -235,6 +235,6 @@ budget is accounted for inside the engine (the B1 `@budget` probe is the only al
 - [ARCHITECTURE.md](ARCHITECTURE.md) — model, invariants, frozen API, CIC1 format
 - [ROADMAP.md](ROADMAP.md) — rows, lanes, gates and evidence
 - [examples/README.md](examples/README.md) — the miniature compiler pipeline, edit by edit
-- [CHANGELOG.md](CHANGELOG.md) — what shipped in 0.1.0
+- [CHANGELOG.md](CHANGELOG.md) — what shipped in 0.2.0
 - [SECURITY.md](SECURITY.md) and [docs/threat-model.md](docs/threat-model.md) — reporting, assets, parsers, accepted risks
 - [AGENTS.md](AGENTS.md) — the rules every lane follows
