@@ -387,3 +387,17 @@ test "gate G1: Table take of a middle entry returns it and leaves every other pr
         }
     }
 }
+
+test "gate G1: a table handle cached before clear never resolves after it" {
+    let t: cicatrix.memo.Table = cicatrix.memo.Table.new()
+    let sa: cicatrix.core.Slot = g1_slot("clear_a")
+    cicatrix.memo.Table.put(mut t, g1_entry_at("clear_a", std.bytes.of_str("a"), g1_stamp(1u64)))
+    let ha: u64 = cicatrix.memo.Table.slot_hash(sa)
+    let ia: (u64, u64) = match cicatrix.memo.Table.entry_id_h(t, ha, sa) {
+        .Some(x) => x,
+        .None => (u64.MAX, 0u64),
+    }
+    cicatrix.memo.Table.clear(mut t)
+    cicatrix.memo.Table.put(mut t, g1_entry_at("clear_b", std.bytes.of_str("b"), g1_stamp(2u64)))
+    assert cicatrix.memo.Table.peek_at(t, ia.0, ia.1).is_none()
+}
