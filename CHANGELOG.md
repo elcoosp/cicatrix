@@ -7,6 +7,14 @@ All notable changes to cicatrix. Versions follow the versions of the workspace p
 
 ### Changed
 
+- Moved to **Blood 0.0.29**: toolchain pin, refreshed package lock, CI installs 0.0.29, docs pins and the
+  tests badge (328). `blood lint` on 0.0.29 raises advice only: 4 `bool_param_flag` and 2
+  `too_many_params` in the engine's internal `fetch_cell` / `fetch_probe` / `lookup_entry_slot` /
+  `val_cell_frame` helpers (same two rules coag saw), plus pre-existing `unmarked_copy` /
+  `needless_clone` advice.
+
+### Changed
+
 - Moved to **Blood 0.0.28**: workspace toolchain pin, `Grant` entries now carry their `source`,
   coag bumped to **v0.2.7** (and the transitive `coag.cov` grant added), thrombin bumped to
   **v0.2.0**, G25's pin assertion updated, CI installs 0.0.28.

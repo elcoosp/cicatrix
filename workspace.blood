@@ -2,7 +2,7 @@
 /// `gates/` holds the gate tests (one file per gate, titles start with "gate G<n>").
 Workspace {
     members: [".", "core", "memo", "graph", "engine", "disk", "obs", "cli", "bench", "examples", "fuzz", "adapters/clot", "gates", "facade"]
-    toolchain: "0.0.28"
+    toolchain: "0.0.29"
     grants: [
         Grant { via: ["coag.campaign", "coag.fit"], source: .Git { url: "https://github.com/elcoosp/coag.git", path: "fit" }, caps: [.Fs] }
         Grant { via: ["coag.campaign", "coag.cov"], source: .Git { url: "https://github.com/elcoosp/coag.git", path: "cov" }, caps: [.Fs] }

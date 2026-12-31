@@ -5,7 +5,7 @@ Every claim the README makes, and where it is proven.
 | Claim | Evidence |
 |---|---|
 | No `unsafe`, no FFI | `rg -w unsafe` over `*.blood` returns 0 matches; no `extern` declarations in the tree |
-| 27 gates, 324 tests, green | `blood test` over `gates/`; CI job `gates` in `.github/workflows/ci.yml`; per-gate table in [docs/STATUS.md](STATUS.md) |
+| 27 gates, 328 tests, green | `blood test` over `gates/`; CI job `gates` in `.github/workflows/ci.yml`; per-gate table in [docs/STATUS.md](STATUS.md) |
 | Warm hit 215 ns, one allocation, ≤ 400 ns budget | `bench/bench.blood` B1, `slo.toml b1_max_ns_per_hit`, evidence `evidence/G18.md`, ADR-001 / ADR-005 |
 | 100k-node graph edit: 0.1 % executions, 99.9 % hits | `slo.toml` B4 budgets, `evidence/G10.md` |
 | Restore of a 10k-entry store: 24 ms (budget ≤ 300 ms) | `evidence/G20.md` (packed `CICX` index), ADR-003 |
