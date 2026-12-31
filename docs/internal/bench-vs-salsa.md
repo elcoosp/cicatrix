@@ -213,3 +213,11 @@ the load recorded. Load observed 9.39–9.78 during the whole run (raw log kept 
 Both sides re-execute exactly 100 of 100 000 nodes on the B4 edit (verified in each pass).
 B1 moved 145 → 99 ns/hit with the flat open-addressed table, the flat shard index and the
 snapshot def cache; the remaining B1 cost is the slot probe and the owned `Value` return (ADR-001).
+
+## ABBA after lane 4 (main b1076aa), heavily loaded host
+
+Load 1-minute observed 64.05–69.34 for the whole run (5 pairs A,B,B,A; 10 samples per side).
+Medians: cicatrix B1 **987 ns/hit** (584–1392) vs salsa **38.3 ns/hit** (7.9–78.1) → salsa ~26×
+faster on the hit path; cicatrix B4 edit **12.96 ms** (7.58–47.05) vs salsa **45.86 ms**
+(5.56–95.22) → cicatrix ~3.5× faster on the edit pass. The spread is huge at this load; the
+directions match the quiet-host runs (B1 loss, B4 win) and no absolute claim is made from it.
