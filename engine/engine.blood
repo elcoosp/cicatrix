@@ -43,7 +43,8 @@ priv struct InputChange {
     h: u64
 }
 
-/// One key-index row: maps a `(query, key bytes)` cell hash to its canonical slot.
+/// One key-index row: maps a `(query, key bytes)` cell hash to its canonical slot, plus a cached
+/// `(id, gen)` into the shard's memo table so a warm hit skips the table's hash probe.
 priv struct IndexRow {
     key_bytes: Vec<u8>
     slot: cicatrix.core.Slot
@@ -52,6 +53,8 @@ priv struct IndexRow {
     is_input: bool
     key_u64: u64
     is_u64: bool
+    entry_id: u64
+    entry_gen: u64
 }
 
 /// Flat open-addressed `u64 -> u64` map for the per-shard key index (rows are never removed).
@@ -262,6 +265,7 @@ pub struct Snapshot {
     priv at: cicatrix.core.Stamp
     priv defs: Vec<QueryDef>
     priv def_keys: Vec<DefKey>
+    priv def_tab: Vec<u64>
 }
 
 /// A shareable, fiber-safe snapshot view pinned at one revision.
@@ -803,6 +807,10 @@ priv fn index_add(mut sh: Shard, kb: Vec<u8>, slot: cicatrix.core.Slot, h: u64, 
     let shash: u64 = cicatrix.memo.Table.slot_hash(slot)
     let is_u64: bool = kb.len() == 8u64
     let key_u64: u64 = if is_u64 { cicatrix.core.decode_u64(kb.view_of()) ?? 0u64 } else { 0u64 }
+    let packed: (u64, u64) = match cicatrix.memo.Table.entry_id_h(sh.inner[0u64].table, shash, slot) {
+        .Some((eid, egen)) => (eid, egen),
+        .None => (u64.MAX, 0u64),
+    }
     sh.inner[0u64].rows.push(IndexRow {
         key_bytes: kb.clone(),
         slot: slot.clone(),
@@ -811,6 +819,8 @@ priv fn index_add(mut sh: Shard, kb: Vec<u8>, slot: cicatrix.core.Slot, h: u64, 
         is_input: is_input,
         key_u64: key_u64,
         is_u64: is_u64,
+        entry_id: packed.0,
+        entry_gen: packed.1,
     })
     flat_index_insert(mut sh.inner[0u64].index, h, id)
 }
@@ -2327,6 +2337,25 @@ priv enum TopCell {
     Hit { value: Vec<u8> }
     Miss { slot: cicatrix.core.Slot }
     NoIndex
+    Cancel
+}
+
+/// The warm-hit predicate: the entry is live at `now` and, for a derived cell, verified at it.
+priv fn top_cell_live(e: view cicatrix.memo.Entry, is_input: bool, now: cicatrix.core.Stamp) -> bool {
+    let ch: cicatrix.core.Stamp = e.changed_at
+    let le_changed: bool = ch.epoch < now.epoch || (ch.epoch == now.epoch && ch.seq <= now.seq)
+    if !le_changed { return false }
+    if is_input { return true }
+    let ve: cicatrix.core.Stamp = e.verified_at
+    ve.epoch > now.epoch || (ve.epoch == now.epoch && ve.seq >= now.seq)
+}
+
+/// One row's read-only lookup verdict, carrying an optional `(id, gen)` refresh for its cache.
+priv enum RowOutcome {
+    Hit { value: Vec<u8>, cache: bool, eid: u64, egen: u64 }
+    Miss { slot: cicatrix.core.Slot, cache: bool, eid: u64, egen: u64 }
+    Next { next: u64 }
+    NoIndex
 }
 
 /// One shard-local top-level lookup: finds the indexed row and peeks its entry without cloning
@@ -2346,7 +2375,7 @@ priv fn top_cell(
         .Some(head) => {
             let i: u64 = head
             loop {
-                match sh.inner[0u64].rows.get_view(i) {
+                let outcome: RowOutcome = match sh.inner[0u64].rows.get_view(i) {
                     .Some(r) => {
                         let same_q: bool = r.slot.query.name == name && r.slot.query.version == version
                         let same_k: bool = if use_u64 {
@@ -2355,21 +2384,57 @@ priv fn top_cell(
                             bytes_eq(r.key_bytes.view_of(), kb)
                         }
                         if same_q && same_k {
-                            match cicatrix.memo.Table.peek_view_h(sh.inner[0u64].table, r.slot_hash, r.slot) {
+                            let r_is_input: bool = r.is_input
+                            match cicatrix.memo.Table.peek_at(sh.inner[0u64].table, r.entry_id, r.entry_gen) {
                                 .Some(e) => {
-                                    if e.changed_at <= now && (r.is_input || e.verified_at >= now) {
-                                        sh.inner[0u64].st.hits = sh.inner[0u64].st.hits + 1u64
-                                        return TopCell.Hit { value: e.value.clone() }
+                                    if top_cell_live(e, r_is_input, now) {
+                                        RowOutcome.Hit { value: e.value.clone(), cache: false, eid: 0u64, egen: 0u64 }
+                                    } else {
+                                        RowOutcome.Miss { slot: r.slot.clone(), cache: false, eid: 0u64, egen: 0u64 }
                                     }
-                                    return TopCell.Miss { slot: r.slot.clone() }
                                 },
-                                .None => return TopCell.Miss { slot: r.slot.clone() },
+                                .None => {
+                                    let r_hash: u64 = r.slot_hash
+                                    match cicatrix.memo.Table.peek_view_h(sh.inner[0u64].table, r_hash, r.slot) {
+                                        .Some(e) => {
+                                            let (eid, egen, has): (u64, u64, bool) = match cicatrix.memo.Table.entry_id_h(sh.inner[0u64].table, r_hash, r.slot) {
+                                                .Some((x, y)) => (x, y, true),
+                                                .None => (0u64, 0u64, false),
+                                            }
+                                            if top_cell_live(e, r_is_input, now) {
+                                                RowOutcome.Hit { value: e.value.clone(), cache: has, eid: eid, egen: egen }
+                                            } else {
+                                                RowOutcome.Miss { slot: r.slot.clone(), cache: has, eid: eid, egen: egen }
+                                            }
+                                        },
+                                        .None => RowOutcome.Miss { slot: r.slot.clone(), cache: false, eid: 0u64, egen: 0u64 },
+                                    }
+                                },
                             }
+                        } else {
+                            if r.next == NO_ROW { RowOutcome.NoIndex } else { RowOutcome.Next { next: r.next } }
                         }
-                        if r.next == NO_ROW { return TopCell.NoIndex }
-                        i = r.next
                     },
-                    .None => return TopCell.NoIndex,
+                    .None => RowOutcome.NoIndex,
+                }
+                match outcome {
+                    .Hit { value, cache, eid, egen } => {
+                        if cache {
+                            sh.inner[0u64].rows[i].entry_id = eid
+                            sh.inner[0u64].rows[i].entry_gen = egen
+                        }
+                        sh.inner[0u64].st.hits = sh.inner[0u64].st.hits + 1u64
+                        return TopCell.Hit { value: value }
+                    },
+                    .Miss { slot, cache, eid, egen } => {
+                        if cache {
+                            sh.inner[0u64].rows[i].entry_id = eid
+                            sh.inner[0u64].rows[i].entry_gen = egen
+                        }
+                        return TopCell.Miss { slot: slot }
+                    },
+                    .Next { next } => { i = next },
+                    .NoIndex => return TopCell.NoIndex,
                 }
             }
         },
@@ -2388,13 +2453,17 @@ priv fn top_hit(
         if do_call_cancel(world, tok, now, id, key) {
             return HitStep.Cancel
         }
-    } else if do_cancel(world, now, id, key) {
-        return HitStep.Cancel
     }
     let h: u64 = cell_hash(id, key.bytes.view_of())
     let csi: u64 = cell_shard(h)
     let is_input: bool = spec.kind == .Input
     let step: TopCell = std.sync.Shared.with<World, TopCell>(world, |w: World| -> TopCell {
+        if w.cancel_flag.load(std.sync.Ordering.Acquire) {
+            let cancelled: bool = std.sync.Shared.with_mutex<Meta, bool>(w.meta, |mut m: Meta| -> bool {
+                is_cancelled_meta(m, now)
+            })
+            if cancelled { return TopCell.Cancel }
+        }
         std.sync.Shared.with_mutex<Shard, TopCell>(w.shards[csi], |mut sh: Shard| -> TopCell {
             top_cell(mut sh, id.name, id.version, key.bytes.view_of(), 0u64, false, h, now)
         })
@@ -2402,6 +2471,10 @@ priv fn top_hit(
     match step {
         .Hit { value } => HitStep.Hit { value: value },
         .Miss { slot } => HitStep.Miss { slot: Option.Some(slot), indexed: true },
+        .Cancel => {
+            let _ = do_cancel(world, now, id, key)
+            HitStep.Cancel
+        },
         .NoIndex => {
             if has_unindexed(world) {
                 match migrate_restored(world, csi, h, id, key, spec.kind == .Input) {
@@ -2424,14 +2497,15 @@ priv fn top_hit_plain(
     is_input: bool,
     key: cicatrix.core.Key,
 ) -> HitStep {
-    if cancel_now(world, now) {
-        if do_cancel(world, now, cicatrix.core.QueryId { name: name.clone(), version: version }, key) {
-            return HitStep.Cancel
-        }
-    }
     let h: u64 = cell_hash_tag(tag, key.bytes.view_of())
     let csi: u64 = cell_shard(h)
     let step: TopCell = std.sync.Shared.with<World, TopCell>(world, |w: World| -> TopCell {
+        if w.cancel_flag.load(std.sync.Ordering.Acquire) {
+            let cancelled: bool = std.sync.Shared.with_mutex<Meta, bool>(w.meta, |mut m: Meta| -> bool {
+                is_cancelled_meta(m, now)
+            })
+            if cancelled { return TopCell.Cancel }
+        }
         std.sync.Shared.with_mutex<Shard, TopCell>(w.shards[csi], |mut sh: Shard| -> TopCell {
             top_cell(mut sh, name, version, key.bytes.view_of(), 0u64, false, h, now)
         })
@@ -2439,6 +2513,10 @@ priv fn top_hit_plain(
     match step {
         .Hit { value } => HitStep.Hit { value: value },
         .Miss { slot } => HitStep.Miss { slot: Option.Some(slot), indexed: true },
+        .Cancel => {
+            let _ = do_cancel(world, now, cicatrix.core.QueryId { name: name.clone(), version: version }, key)
+            HitStep.Cancel
+        },
         .NoIndex => {
             if has_unindexed(world) {
                 match migrate_restored(world, csi, h, cicatrix.core.QueryId { name: name.clone(), version: version }, key, is_input) {
@@ -2461,16 +2539,16 @@ priv fn top_hit_plain_u64(
     is_input: bool,
     v: u64,
 ) -> HitStep {
-    if cancel_now(world, now) {
-        let cancel_key: cicatrix.core.Key = cicatrix.core.Key.from_u64(v)
-        if do_cancel(world, now, cicatrix.core.QueryId { name: name.clone(), version: version }, cancel_key) {
-            return HitStep.Cancel
-        }
-    }
     let h: u64 = cell_hash_u64_tag(tag, v)
     let csi: u64 = cell_shard(h)
     let empty: [u8; 0] = []
     let step: TopCell = std.sync.Shared.with<World, TopCell>(world, |w: World| -> TopCell {
+        if w.cancel_flag.load(std.sync.Ordering.Acquire) {
+            let cancelled: bool = std.sync.Shared.with_mutex<Meta, bool>(w.meta, |mut m: Meta| -> bool {
+                is_cancelled_meta(m, now)
+            })
+            if cancelled { return TopCell.Cancel }
+        }
         std.sync.Shared.with_mutex<Shard, TopCell>(w.shards[csi], |mut sh: Shard| -> TopCell {
             top_cell(mut sh, name, version, empty, v, true, h, now)
         })
@@ -2478,6 +2556,11 @@ priv fn top_hit_plain_u64(
     match step {
         .Hit { value } => HitStep.Hit { value: value },
         .Miss { slot } => HitStep.Miss { slot: Option.Some(slot), indexed: true },
+        .Cancel => {
+            let cancel_key: cicatrix.core.Key = cicatrix.core.Key.from_u64(v)
+            let _ = do_cancel(world, now, cicatrix.core.QueryId { name: name.clone(), version: version }, cancel_key)
+            HitStep.Cancel
+        },
         .NoIndex => {
             if has_unindexed(world) {
                 let key: cicatrix.core.Key = cicatrix.core.Key.from_u64(v)
@@ -2830,27 +2913,62 @@ priv fn def_keys_of(defs: Vec<QueryDef>) -> Vec<DefKey> {
     out
 }
 
-/// Resolves a query against the snapshot's declared set by tag (hash then name equality).
-priv fn snap_def_kind(snap: Snapshot, name: str, version: u32, tag: u64) -> Option<bool> {
+@overflow(wrap)
+priv fn def_mix(h: u64) -> u64 {
+    let x: u64 = h * 11400714819323198485u64
+    x ^ (x >> 32u64)
+}
+
+/// A flat open-addressed `tag -> def index + 1` map for O(1) declaration lookup on the hit path.
+@overflow(wrap)
+priv fn def_tab_of(defs: Vec<QueryDef>) -> Vec<u64> {
+    let n: u64 = defs.len()
+    if n == 0u64 { return Vec.new<u64>() }
+    let cap: u64 = 8u64
+    while cap < n * 2u64 { cap = cap * 2u64 }
+    let tab: Vec<u64> = Vec.filled<u64>(cap, 0u64)
+    let mask: u64 = cap - 1u64
     let i: u64 = 0u64
-    let n: u64 = snap.def_keys.len()
     while i < n {
-        match snap.def_keys.get_view(i) {
-            .Some(dk) => {
-                if dk.qh == tag && dk.version == version {
-                    match snap.defs.get_view(dk.idx) {
-                        .Some(qd) => {
-                            if qd.id.name == name { return Option.Some(dk.is_input) }
-                        },
-                        .None => {},
-                    }
-                }
+        match defs.get_view(i) {
+            .Some(d) => {
+                let tag: u64 = query_tag(d.id.name, d.id.version)
+                let j: u64 = def_mix(tag) & mask
+                while tab[j] != 0u64 { j = (j + 1u64) & mask }
+                tab[j] = i + 1u64
             },
             .None => {},
         }
         i = i + 1u64
     }
-    Option.None
+    tab
+}
+
+/// Resolves a query against the snapshot's declared set in O(1) by tag (hash then name equality).
+priv fn snap_def_kind(snap: Snapshot, name: str, version: u32, tag: u64) -> Option<bool> {
+    let cap: u64 = snap.def_tab.len()
+    if cap == 0u64 { return Option.None }
+    let mask: u64 = cap - 1u64
+    let start: u64 = def_mix(tag) & mask
+    let i: u64 = start
+    loop {
+        match snap.def_tab.get_view(i) {
+            .Some(v) => {
+                if v == 0u64 { return Option.None }
+                match snap.defs.get_view(v - 1u64) {
+                    .Some(qd) => {
+                        if qd.id.name == name && qd.id.version == version {
+                            return Option.Some(qd.spec.kind == .Input)
+                        }
+                    },
+                    .None => {},
+                }
+                i = (i + 1u64) & mask
+                if i == start { return Option.None }
+            },
+            .None => return Option.None,
+        }
+    }
 }
 
 pub fn cicatrix.engine.Runtime.snapshot(rt: Runtime) -> Snapshot fails { cicatrix.core.Error } {
@@ -2864,6 +2982,7 @@ pub fn cicatrix.engine.Runtime.snapshot(rt: Runtime) -> Snapshot fails { cicatri
         at: at,
         defs: rt.defs.clone(),
         def_keys: def_keys_of(rt.defs),
+        def_tab: def_tab_of(rt.defs),
     }
 }
 

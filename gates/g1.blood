@@ -172,6 +172,34 @@ test "gate G1: Table.drop removes an existing entry and reports true" {
     assert cicatrix.memo.Table.contains(t, slot) == false
 }
 
+test "gate G1: Table cached id follows reuse by generation" {
+    let t: cicatrix.memo.Table = cicatrix.memo.Table.new()
+    let sa: cicatrix.core.Slot = g1_slot("cache_a")
+    let sb: cicatrix.core.Slot = g1_slot("cache_b")
+    let sc: cicatrix.core.Slot = g1_slot("cache_c")
+    cicatrix.memo.Table.put(mut t, g1_entry_at("cache_a", std.bytes.of_str("a"), g1_stamp(1u64)))
+    cicatrix.memo.Table.put(mut t, g1_entry_at("cache_b", std.bytes.of_str("b"), g1_stamp(2u64)))
+    let ha: u64 = cicatrix.memo.Table.slot_hash(sa)
+    let ia: (u64, u64) = match cicatrix.memo.Table.entry_id_h(t, ha, sa) {
+        .Some(x) => x,
+        .None => (u64.MAX, 0u64),
+    }
+    assert ia.0 != u64.MAX
+    assert cicatrix.memo.Table.peek_at(t, ia.0, ia.1).is_some()
+    let _ = cicatrix.memo.Table.take(mut t, sa)
+    assert cicatrix.memo.Table.peek_at(t, ia.0, ia.1).is_none()
+    cicatrix.memo.Table.put(mut t, g1_entry_at("cache_c", std.bytes.of_str("c"), g1_stamp(3u64)))
+    let hc: u64 = cicatrix.memo.Table.slot_hash(sc)
+    let ic: (u64, u64) = match cicatrix.memo.Table.entry_id_h(t, hc, sc) {
+        .Some(x) => x,
+        .None => (u64.MAX, 0u64),
+    }
+    assert ic.0 == ia.0
+    assert ic.1 != ia.1
+    assert cicatrix.memo.Table.peek_at(t, ia.0, ia.1).is_none()
+    assert cicatrix.memo.Table.peek_at(t, ic.0, ic.1).is_some()
+}
+
 test "gate G1: Table.peek returns an owned clone the caller can mutate" {
     let t: cicatrix.memo.Table = g1_seed(1u64)
     let slot: cicatrix.core.Slot = cicatrix.core.Slot {
