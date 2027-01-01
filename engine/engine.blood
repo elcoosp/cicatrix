@@ -230,10 +230,194 @@ const INPUT_LOG_CAP: u64 = 4096u64
 priv struct World {
     shards: Vec<std.sync.Shared<std.sync.Mutex<Shard>>>
     meta: std.sync.Shared<std.sync.Mutex<Meta>>
-    cancel_flag: std.sync.Atomic<bool>
+    cancel_flag: std.sync.Shared<std.sync.Atomic<bool>>
+    cache_hits: std.sync.Shared<std.sync.Atomic<u64>>
     event_capacity: u64
     epoch: u64
     has_unindexed: bool
+}
+
+const SNAP_CACHE_SETS: u64 = 1024u64
+const SNAP_CACHE_SLOTS: u64 = 2048u64
+const SNAP_CACHE_MAX_VALUE: u64 = 256u64
+const SNAP_CACHE_MAX_KEY: u64 = 256u64
+
+/// One snapshot cache slot: a query/key identity plus the owned value bytes. Each set has two
+/// ways; `seq` orders replacements without a clock.
+priv struct SnapSlot {
+    valid: bool
+    tag: u64
+    name: str
+    version: u32
+    is_u64: bool
+    key_u64: u64
+    key_bytes: Vec<u8>
+    value: Vec<u8>
+    seq: u64
+}
+
+/// A fixed-size, per-snapshot memo cache. Answers at one pinned revision are immutable, so a
+/// repeat query at that snapshot can be served without touching the shard lock.
+priv struct SnapCache {
+    slots: Vec<SnapSlot>
+    tick: u64
+}
+
+/// Builds a fixed-size, bounded snapshot cache with every slot empty.
+priv fn snap_cache_new() -> SnapCache {
+    let slots: Vec<SnapSlot> = Vec.with_capacity<SnapSlot>(SNAP_CACHE_SLOTS)
+    let i: u64 = 0u64
+    while i < SNAP_CACHE_SLOTS {
+        slots.push(SnapSlot {
+            valid: false,
+            tag: 0u64,
+            name: "",
+            version: 0u32,
+            is_u64: false,
+            key_u64: 0u64,
+            key_bytes: Vec.new<u8>(),
+            value: Vec.new<u8>(),
+            seq: 0u64,
+        })
+        i = i + 1u64
+    }
+    SnapCache { slots: slots, tick: 0u64 }
+}
+
+priv fn snap_cache_lookup_u64(
+    cache: std.sync.Mutex<SnapCache>,
+    name: str,
+    version: u32,
+    tag: u64,
+    v: u64,
+) -> Option<Vec<u8>> {
+    let base: u64 = (cell_hash_u64_tag(tag, v) % SNAP_CACHE_SETS) * 2u64
+    cache.with { mut c: SnapCache =>
+        let s0: SnapSlot = c.slots[base]
+        if s0.valid && s0.is_u64 && s0.key_u64 == v && s0.tag == tag && s0.name == name && s0.version == version {
+            return Option.Some(copy_bytes(s0.value.view_of()))
+        }
+        let s1: SnapSlot = c.slots[base + 1u64]
+        if s1.valid && s1.is_u64 && s1.key_u64 == v && s1.tag == tag && s1.name == name && s1.version == version {
+            return Option.Some(copy_bytes(s1.value.view_of()))
+        }
+        Option.None
+    }
+}
+
+priv fn snap_cache_lookup_bytes(
+    cache: std.sync.Mutex<SnapCache>,
+    name: str,
+    version: u32,
+    tag: u64,
+    kb: [u8],
+) -> Option<Vec<u8>> {
+    if kb.len() == 8u64 {
+        match cicatrix.core.decode_u64(kb) {
+            .Some(v) => return snap_cache_lookup_u64(cache, name, version, tag, v),
+            .None => {},
+        }
+    }
+    let base: u64 = (cell_hash_tag(tag, kb) % SNAP_CACHE_SETS) * 2u64
+    cache.with { mut c: SnapCache =>
+        let s0: SnapSlot = c.slots[base]
+        if s0.valid && !s0.is_u64 && s0.tag == tag && s0.name == name && s0.version == version
+            && bytes_eq(s0.key_bytes.view_of(), kb) {
+            return Option.Some(copy_bytes(s0.value.view_of()))
+        }
+        let s1: SnapSlot = c.slots[base + 1u64]
+        if s1.valid && !s1.is_u64 && s1.tag == tag && s1.name == name && s1.version == version
+            && bytes_eq(s1.key_bytes.view_of(), kb) {
+            return Option.Some(copy_bytes(s1.value.view_of()))
+        }
+        Option.None
+    }
+}
+
+priv fn snap_cache_put(
+    cache: std.sync.Mutex<SnapCache>,
+    h: u64,
+    name: str,
+    version: u32,
+    tag: u64,
+    is_u64: bool,
+    key_u64: u64,
+    move key_bytes: Vec<u8>,
+    val: [u8],
+) {
+    let base: u64 = (h % SNAP_CACHE_SETS) * 2u64
+    cache.with { mut c: SnapCache =>
+        let s0: SnapSlot = c.slots[base]
+        let s1: SnapSlot = c.slots[base + 1u64]
+        let slot_ix: u64 = if !s0.valid {
+            base
+        } else if !s1.valid {
+            base + 1u64
+        } else if s0.seq <= s1.seq {
+            base
+        } else {
+            base + 1u64
+        }
+        c.tick = c.tick + 1u64
+        c.slots[slot_ix] = SnapSlot {
+            valid: true,
+            tag: tag,
+            name: name.clone(),
+            version: version,
+            is_u64: is_u64,
+            key_u64: key_u64,
+            key_bytes: move key_bytes,
+            value: copy_bytes(val),
+            seq: c.tick,
+        }
+    }
+}
+
+priv fn snap_cache_store_u64(
+    cache: std.sync.Mutex<SnapCache>,
+    name: str,
+    version: u32,
+    tag: u64,
+    v: u64,
+    val: [u8],
+) {
+    snap_cache_put(cache, cell_hash_u64_tag(tag, v), name, version, tag, true, v, Vec.new<u8>(), val)
+}
+
+priv fn snap_cache_store_bytes(
+    cache: std.sync.Mutex<SnapCache>,
+    name: str,
+    version: u32,
+    tag: u64,
+    kb: [u8],
+    val: [u8],
+) {
+    if kb.len() == 8u64 {
+        match cicatrix.core.decode_u64(kb) {
+            .Some(v) => {
+                snap_cache_store_u64(cache, name, version, tag, v, val)
+                return
+            },
+            .None => {},
+        }
+    }
+    snap_cache_put(cache, cell_hash_tag(tag, kb), name, version, tag, false, 0u64, copy_bytes(kb), val)
+}
+
+priv fn snap_cache_can_store(kb_len: u64, val_len: u64) -> bool {
+    kb_len <= SNAP_CACHE_MAX_KEY && val_len <= SNAP_CACHE_MAX_VALUE
+}
+
+priv fn snap_cache_cancelled(cancel: std.sync.Shared<std.sync.Atomic<bool>>) -> bool {
+    std.sync.Shared.with<std.sync.Atomic<bool>, bool>(cancel, |a: std.sync.Atomic<bool>| -> bool {
+        a.load(std.sync.Ordering.Acquire)
+    })
+}
+
+priv fn snap_cache_count_hit(hits: std.sync.Shared<std.sync.Atomic<u64>>) {
+    std.sync.Shared.with<std.sync.Atomic<u64>, ()>(hits, |a: std.sync.Atomic<u64>| -> () {
+        let _ = a.fetch_add(1u64, std.sync.Ordering.Relaxed)
+    })
 }
 
 /// Owns the shard table, the revision, the event ring and (optionally) the durable store.
@@ -259,6 +443,9 @@ pub struct Snapshot {
     priv defs: Vec<QueryDef>
     priv def_keys: Vec<DefKey>
     priv def_tab: Vec<u64>
+    priv cache: std.sync.Mutex<SnapCache>
+    priv cancel: std.sync.Shared<std.sync.Atomic<bool>>
+    priv hits: std.sync.Shared<std.sync.Atomic<u64>>
 }
 
 /// A shareable, fiber-safe snapshot view pinned at one revision.
@@ -266,6 +453,9 @@ pub struct SharedSnapshot {
     priv world: std.sync.Shared<World>
     priv at: cicatrix.core.Stamp
     priv specs: Vec<cicatrix.core.Spec>
+    priv cache: std.sync.Mutex<SnapCache>
+    priv cancel: std.sync.Shared<std.sync.Atomic<bool>>
+    priv hits: std.sync.Shared<std.sync.Atomic<u64>>
 }
 
 /// The execution handle passed to `Query.compute`: dependency recording goes through it.
@@ -525,6 +715,10 @@ priv fn stats_read(world: std.sync.Shared<World>) -> cicatrix.obs.Stats {
             })
             i = i + 1u64
         }
+        let snap_hits: u64 = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(w.cache_hits, |a: std.sync.Atomic<u64>| -> u64 {
+            a.load(std.sync.Ordering.Relaxed)
+        })
+        hits = hits + snap_hits
         cicatrix.obs.Stats {
             hits: hits, misses: misses, validations: validations, executions: executions,
             cutoffs: cutoffs, cancels: cancels, evictions: evictions, restored: restored,
@@ -1159,7 +1353,9 @@ priv fn ctx_new() -> std.sync.Shared<std.sync.Mutex<ExecCtx>> {
 
 priv fn quick_cancelled(world: std.sync.Shared<World>) -> bool {
     std.sync.Shared.with<World, bool>(world, |w: World| -> bool {
-        w.cancel_flag.load(std.sync.Ordering.Acquire)
+        std.sync.Shared.with<std.sync.Atomic<bool>, bool>(w.cancel_flag, |a: std.sync.Atomic<bool>| -> bool {
+            a.load(std.sync.Ordering.Acquire)
+        })
     })
 }
 
@@ -2513,7 +2709,9 @@ priv fn top_hit(
     let csi: u64 = cell_shard(h)
     let is_input: bool = spec.kind == .Input
     let step: TopCell = std.sync.Shared.with<World, TopCell>(world, |w: World| -> TopCell {
-        if w.cancel_flag.load(std.sync.Ordering.Acquire) {
+        if std.sync.Shared.with<std.sync.Atomic<bool>, bool>(w.cancel_flag, |a: std.sync.Atomic<bool>| -> bool {
+            a.load(std.sync.Ordering.Acquire)
+        }) {
             let cancelled: bool = std.sync.Shared.with_mutex<Meta, bool>(w.meta, |mut m: Meta| -> bool {
                 is_cancelled_meta(m, now)
             })
@@ -2555,7 +2753,9 @@ priv fn top_hit_plain(
     let h: u64 = cell_hash_tag(tag, key.bytes.view_of())
     let csi: u64 = cell_shard(h)
     let step: TopCell = std.sync.Shared.with<World, TopCell>(world, |w: World| -> TopCell {
-        if w.cancel_flag.load(std.sync.Ordering.Acquire) {
+        if std.sync.Shared.with<std.sync.Atomic<bool>, bool>(w.cancel_flag, |a: std.sync.Atomic<bool>| -> bool {
+            a.load(std.sync.Ordering.Acquire)
+        }) {
             let cancelled: bool = std.sync.Shared.with_mutex<Meta, bool>(w.meta, |mut m: Meta| -> bool {
                 is_cancelled_meta(m, now)
             })
@@ -2589,7 +2789,9 @@ priv fn top_hit_plain_u64(
     let csi: u64 = cell_shard(h)
     let empty: [u8; 0] = []
     let step: TopCell = std.sync.Shared.with<World, TopCell>(world, |w: World| -> TopCell {
-        if w.cancel_flag.load(std.sync.Ordering.Acquire) {
+        if std.sync.Shared.with<std.sync.Atomic<bool>, bool>(w.cancel_flag, |a: std.sync.Atomic<bool>| -> bool {
+            a.load(std.sync.Ordering.Acquire)
+        }) {
             let cancelled: bool = std.sync.Shared.with_mutex<Meta, bool>(w.meta, |mut m: Meta| -> bool {
                 is_cancelled_meta(m, now)
             })
@@ -2666,6 +2868,8 @@ priv fn release_world(move world: std.sync.Shared<World>) {
         std.sync.Shared.release_mutex_with(move w.meta) { move m: Meta =>
             let _ = m
         }
+        std.sync.Shared.release_atomic(move w.cancel_flag)
+        std.sync.Shared.release_atomic(move w.cache_hits)
     }
 }
 
@@ -2771,7 +2975,8 @@ pub fn cicatrix.engine.Runtime.new(options: Options) -> Runtime needs { std.sys.
     let world: World = World {
         shards: shard_list,
         meta: std.sync.Shared.new_mutex<Meta>(move meta),
-        cancel_flag: std.sync.Atomic.new<bool>(false),
+        cancel_flag: std.sync.Shared.new_atomic<bool>(false),
+        cache_hits: std.sync.Shared.new_atomic<u64>(0u64),
         event_capacity: options.event_capacity,
         epoch: epoch,
         has_unindexed: loaded_entries_count > 0u64,
@@ -3028,12 +3233,21 @@ pub fn cicatrix.engine.Runtime.snapshot(rt: Runtime) -> Snapshot fails { cicatri
             m.revision
         })
     })
+    let cancel: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.with<World, std.sync.Shared<std.sync.Atomic<bool>>>(rt.world, |w: World| -> std.sync.Shared<std.sync.Atomic<bool>> {
+        std.sync.Shared.share(w.cancel_flag)
+    })
+    let hits: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.with<World, std.sync.Shared<std.sync.Atomic<u64>>>(rt.world, |w: World| -> std.sync.Shared<std.sync.Atomic<u64>> {
+        std.sync.Shared.share(w.cache_hits)
+    })
     Snapshot {
         world: std.sync.Shared.share(rt.world),
         at: at,
         defs: rt.defs.clone(),
         def_keys: def_keys_of(rt.defs),
         def_tab: def_tab_of(rt.defs),
+        cache: std.sync.Mutex.new<SnapCache>(snap_cache_new()),
+        cancel: cancel,
+        hits: hits,
     }
 }
 
@@ -3050,7 +3264,9 @@ pub fn cicatrix.engine.Runtime.cancel(rt: Runtime) {
         std.sync.Shared.with_mutex<Meta, ()>(w.meta, |mut m: Meta| -> () {
             m.cancel_floor = Option.Some(m.revision)
         })
-        w.cancel_flag.store(true, std.sync.Ordering.Release)
+        std.sync.Shared.with<std.sync.Atomic<bool>, ()>(w.cancel_flag, |a: std.sync.Atomic<bool>| -> () {
+            a.store(true, std.sync.Ordering.Release)
+        })
     })
 }
 
@@ -3474,8 +3690,22 @@ pub fn cicatrix.engine.Snapshot.get<Q: Query>(snap: Snapshot, key: cicatrix.core
         .Some(b) => b,
         .None => fail .UnknownQuery { query: cicatrix.core.QueryId { name: spec.name.clone(), version: spec.version } },
     }
+    if !snap_cache_cancelled(snap.cancel) {
+        match snap_cache_lookup_bytes(snap.cache, spec.name, spec.version, tag, key.bytes.view_of()) {
+            .Some(value) => {
+                snap_cache_count_hit(snap.hits)
+                return cicatrix.core.Value.new(value)
+            },
+            .None => {},
+        }
+    }
     let hint: Option<cicatrix.core.Slot> = match top_hit_plain(snap.world, snap.at, spec.name, spec.version, tag, is_input, key) {
-        .Hit { value } => return cicatrix.core.Value.new(value),
+        .Hit { value } => {
+            if snap_cache_can_store(key.bytes.len(), value.len()) {
+                snap_cache_store_bytes(snap.cache, spec.name, spec.version, tag, key.bytes.view_of(), value.view_of())
+            }
+            return cicatrix.core.Value.new(value)
+        },
         .Cancel => fail .Cancelled,
         .Miss { slot, indexed } => { let _ = indexed; slot },
         .NoIndex { h, csi } => migrate_on_no_index(snap.world, csi, h, spec.name, spec.version, key, is_input),
@@ -3495,7 +3725,12 @@ pub fn cicatrix.engine.Snapshot.get<Q: Query>(snap: Snapshot, key: cicatrix.core
     }
     release_token_opt(move tok)
     match res {
-        .Ok(v) => v,
+        .Ok(v) => {
+            if snap_cache_can_store(key.bytes.len(), v.bytes.len()) {
+                snap_cache_store_bytes(snap.cache, spec.name, spec.version, tag, key.bytes.view_of(), v.bytes.view_of())
+            }
+            v
+        },
         .Err(e) => fail e,
     }
 }
@@ -3509,8 +3744,22 @@ pub fn cicatrix.engine.Snapshot.get_u64<Q: Query>(snap: Snapshot, v: u64) -> cic
         .Some(b) => b,
         .None => fail .UnknownQuery { query: cicatrix.core.QueryId { name: spec.name.clone(), version: spec.version } },
     }
+    if !snap_cache_cancelled(snap.cancel) {
+        match snap_cache_lookup_u64(snap.cache, spec.name, spec.version, tag, v) {
+            .Some(value) => {
+                snap_cache_count_hit(snap.hits)
+                return cicatrix.core.Value.new(value)
+            },
+            .None => {},
+        }
+    }
     let hint: Option<cicatrix.core.Slot> = match top_hit_plain_u64(snap.world, snap.at, spec.name, spec.version, tag, is_input, v) {
-        .Hit { value } => return cicatrix.core.Value.new(value),
+        .Hit { value } => {
+            if snap_cache_can_store(8u64, value.len()) {
+                snap_cache_store_u64(snap.cache, spec.name, spec.version, tag, v, value.view_of())
+            }
+            return cicatrix.core.Value.new(value)
+        },
         .Cancel => fail .Cancelled,
         .Miss { slot, indexed } => { let _ = indexed; slot },
         .NoIndex { h, csi } => migrate_on_no_index(snap.world, csi, h, spec.name, spec.version, cicatrix.core.Key.from_u64(v), is_input),
@@ -3531,7 +3780,12 @@ pub fn cicatrix.engine.Snapshot.get_u64<Q: Query>(snap: Snapshot, v: u64) -> cic
     }
     release_token_opt(move tok)
     match res {
-        .Ok(v2) => v2,
+        .Ok(v2) => {
+            if snap_cache_can_store(8u64, v2.bytes.len()) {
+                snap_cache_store_u64(snap.cache, spec.name, spec.version, tag, v, v2.bytes.view_of())
+            }
+            v2
+        },
         .Err(e) => fail e,
     }
 }
@@ -3560,8 +3814,22 @@ pub fn cicatrix.engine.Snapshot.get_by(snap: Snapshot, id: cicatrix.core.QueryId
         .Some(b) => b,
         .None => fail .UnknownQuery { query: id.clone() },
     }
+    if !snap_cache_cancelled(snap.cancel) {
+        match snap_cache_lookup_bytes(snap.cache, id.name, id.version, tag, key.bytes.view_of()) {
+            .Some(value) => {
+                snap_cache_count_hit(snap.hits)
+                return cicatrix.core.Value.new(value)
+            },
+            .None => {},
+        }
+    }
     let hint: Option<cicatrix.core.Slot> = match top_hit_plain(snap.world, snap.at, id.name, id.version, tag, is_input, key) {
-        .Hit { value } => return cicatrix.core.Value.new(value),
+        .Hit { value } => {
+            if snap_cache_can_store(key.bytes.len(), value.len()) {
+                snap_cache_store_bytes(snap.cache, id.name, id.version, tag, key.bytes.view_of(), value.view_of())
+            }
+            return cicatrix.core.Value.new(value)
+        },
         .Cancel => fail .Cancelled,
         .Miss { slot, indexed } => { let _ = indexed; slot },
         .NoIndex { h, csi } => migrate_on_no_index(snap.world, csi, h, id.name, id.version, key, is_input),
@@ -3580,7 +3848,12 @@ pub fn cicatrix.engine.Snapshot.get_by(snap: Snapshot, id: cicatrix.core.QueryId
     }
     release_token_opt(move tok)
     match res {
-        .Ok(v) => v,
+        .Ok(v) => {
+            if snap_cache_can_store(key.bytes.len(), v.bytes.len()) {
+                snap_cache_store_bytes(snap.cache, id.name, id.version, tag, key.bytes.view_of(), v.bytes.view_of())
+            }
+            v
+        },
         .Err(e) => fail e,
     }
 }
@@ -3611,7 +3884,15 @@ pub fn cicatrix.engine.Snapshot.is_cancelled(snap: Snapshot) -> bool {
 }
 
 pub fn cicatrix.engine.Snapshot.close(move snap: Snapshot) {
-    release_world(move snap.world)
+    let Snapshot { world: world, at: at, defs: defs, def_keys: def_keys, def_tab: def_tab, cache: cache, cancel: cancel, hits: hits } = move snap
+    let _ = at
+    let _ = defs
+    let _ = def_keys
+    let _ = def_tab
+    let _ = std.sync.Mutex.into_inner<SnapCache>(move cache)
+    std.sync.Shared.release_atomic(move cancel)
+    std.sync.Shared.release_atomic(move hits)
+    release_world(move world)
 }
 
 pub fn cicatrix.engine.Db.get<Q: Query>(db: Db, key: cicatrix.core.Key) -> cicatrix.core.Value fails { cicatrix.core.Error } {
@@ -3686,11 +3967,31 @@ pub fn cicatrix.engine.Runtime.shared_snapshot(rt: Runtime) -> SharedSnapshot fa
             m.revision
         })
     })
-    SharedSnapshot { world: std.sync.Shared.share(rt.world), at: at, specs: snapshot_specs(rt.world) }
+    let cancel: std.sync.Shared<std.sync.Atomic<bool>> = std.sync.Shared.with<World, std.sync.Shared<std.sync.Atomic<bool>>>(rt.world, |w: World| -> std.sync.Shared<std.sync.Atomic<bool>> {
+        std.sync.Shared.share(w.cancel_flag)
+    })
+    let hits: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.with<World, std.sync.Shared<std.sync.Atomic<u64>>>(rt.world, |w: World| -> std.sync.Shared<std.sync.Atomic<u64>> {
+        std.sync.Shared.share(w.cache_hits)
+    })
+    SharedSnapshot {
+        world: std.sync.Shared.share(rt.world),
+        at: at,
+        specs: snapshot_specs(rt.world),
+        cache: std.sync.Mutex.new<SnapCache>(snap_cache_new()),
+        cancel: cancel,
+        hits: hits,
+    }
 }
 
 pub fn cicatrix.engine.Snapshot.shared_snapshot(snap: Snapshot) -> SharedSnapshot {
-    SharedSnapshot { world: std.sync.Shared.share(snap.world), at: snap.at, specs: snapshot_specs(snap.world) }
+    SharedSnapshot {
+        world: std.sync.Shared.share(snap.world),
+        at: snap.at,
+        specs: snapshot_specs(snap.world),
+        cache: std.sync.Mutex.new<SnapCache>(snap_cache_new()),
+        cancel: std.sync.Shared.share(snap.cancel),
+        hits: std.sync.Shared.share(snap.hits),
+    }
 }
 
 priv fn shared_get_q_tok<Q: Query>(
@@ -3774,8 +4075,22 @@ pub fn cicatrix.engine.SharedSnapshot.get<Q: Query>(ss: SharedSnapshot, key: cic
     }
     let is_input: bool = declared.kind == .Input
     let tag: u64 = query_tag(id.name, id.version)
+    if !snap_cache_cancelled(ss.cancel) {
+        match snap_cache_lookup_bytes(ss.cache, id.name, id.version, tag, key.bytes.view_of()) {
+            .Some(value) => {
+                snap_cache_count_hit(ss.hits)
+                return cicatrix.core.Value.new(value)
+            },
+            .None => {},
+        }
+    }
     let hint: Option<cicatrix.core.Slot> = match top_hit_plain(ss.world, ss.at, id.name, id.version, tag, is_input, key) {
-        .Hit { value } => return cicatrix.core.Value.new(value),
+        .Hit { value } => {
+            if snap_cache_can_store(key.bytes.len(), value.len()) {
+                snap_cache_store_bytes(ss.cache, id.name, id.version, tag, key.bytes.view_of(), value.view_of())
+            }
+            return cicatrix.core.Value.new(value)
+        },
         .Cancel => fail .Cancelled,
         .Miss { slot, indexed } => { let _ = indexed; slot },
         .NoIndex { h, csi } => migrate_on_no_index(ss.world, csi, h, id.name, id.version, key, is_input),
@@ -3799,7 +4114,12 @@ pub fn cicatrix.engine.SharedSnapshot.get<Q: Query>(ss: SharedSnapshot, key: cic
     std.sync.Shared.release_mutex(move ctx)
     release_token_opt(move tok)
     match res {
-        .Ok(f) => cicatrix.core.Value.new(f.value),
+        .Ok(f) => {
+            if snap_cache_can_store(key.bytes.len(), f.value.len()) {
+                snap_cache_store_bytes(ss.cache, id.name, id.version, tag, key.bytes.view_of(), f.value.view_of())
+            }
+            cicatrix.core.Value.new(f.value)
+        },
         .Err(e) => fail e,
     }
 }
@@ -3830,8 +4150,22 @@ pub fn cicatrix.engine.SharedSnapshot.get_by(ss: SharedSnapshot, id: cicatrix.co
     }
     let is_input: bool = spec.kind == .Input
     let tag: u64 = query_tag(id.name, id.version)
+    if !snap_cache_cancelled(ss.cancel) {
+        match snap_cache_lookup_bytes(ss.cache, id.name, id.version, tag, key.bytes.view_of()) {
+            .Some(value) => {
+                snap_cache_count_hit(ss.hits)
+                return cicatrix.core.Value.new(value)
+            },
+            .None => {},
+        }
+    }
     let hint: Option<cicatrix.core.Slot> = match top_hit_plain(ss.world, ss.at, id.name, id.version, tag, is_input, key) {
-        .Hit { value } => return cicatrix.core.Value.new(value),
+        .Hit { value } => {
+            if snap_cache_can_store(key.bytes.len(), value.len()) {
+                snap_cache_store_bytes(ss.cache, id.name, id.version, tag, key.bytes.view_of(), value.view_of())
+            }
+            return cicatrix.core.Value.new(value)
+        },
         .Cancel => fail .Cancelled,
         .Miss { slot, indexed } => { let _ = indexed; slot },
         .NoIndex { h, csi } => migrate_on_no_index(ss.world, csi, h, id.name, id.version, key, is_input),
@@ -3847,7 +4181,12 @@ pub fn cicatrix.engine.SharedSnapshot.get_by(ss: SharedSnapshot, id: cicatrix.co
     std.sync.Shared.release_mutex(move ctx)
     release_token_opt(move tok)
     match res {
-        .Ok(f) => cicatrix.core.Value.new(f.value),
+        .Ok(f) => {
+            if snap_cache_can_store(key.bytes.len(), f.value.len()) {
+                snap_cache_store_bytes(ss.cache, id.name, id.version, tag, key.bytes.view_of(), f.value.view_of())
+            }
+            cicatrix.core.Value.new(f.value)
+        },
         .Err(e) => fail e,
     }
 }
@@ -3896,5 +4235,11 @@ pub fn cicatrix.engine.SharedSnapshot.is_cancelled(ss: SharedSnapshot) -> bool {
 }
 
 pub fn cicatrix.engine.SharedSnapshot.close(move ss: SharedSnapshot) {
-    release_world(move ss.world)
+    let SharedSnapshot { world: world, at: at, specs: specs, cache: cache, cancel: cancel, hits: hits } = move ss
+    let _ = at
+    let _ = specs
+    let _ = std.sync.Mutex.into_inner<SnapCache>(move cache)
+    std.sync.Shared.release_atomic(move cancel)
+    std.sync.Shared.release_atomic(move hits)
+    release_world(move world)
 }
