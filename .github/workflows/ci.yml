@@ -20,8 +20,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install Blood
         run: |
-          curl -fsSLO https://github.com/anomalyco/blood/raw/v0.0.29/tools/install/install.sh
-          sh install.sh --version 0.0.29
+          curl -fsSLO https://github.com/anomalyco/blood/raw/v0.0.30/tools/install/install.sh
+          sh install.sh --version 0.0.30
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
       - name: Verify Blood version
         run: |
@@ -44,8 +44,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install Blood
         run: |
-          curl -fsSLO https://github.com/anomalyco/blood/raw/v0.0.29/tools/install/install.sh
-          sh install.sh --version 0.0.29
+          curl -fsSLO https://github.com/anomalyco/blood/raw/v0.0.30/tools/install/install.sh
+          sh install.sh --version 0.0.30
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
       - name: Fetch packages
         run: blood pkg fetch

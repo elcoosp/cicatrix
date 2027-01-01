@@ -1,12 +1,12 @@
 # Status
 
-Head of `main` at the time of writing: see the repo history. Blood toolchain: **0.0.29** (pinned in
-`workspace.blood`). CI: [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) — install Blood 0.0.29,
+Head of `main` at the time of writing: see the repo history. Blood toolchain: **0.0.30** (pinned in
+`workspace.blood`). CI: [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) — install Blood 0.0.30,
 `blood pkg fetch`, lockfile guard, `blood check`, then the deterministic gates.
 
 ## Tests
 
-**328 `test` blocks** in `gates/` (all titled `gate G<n>: …`), run with `blood test`:
+**333 `test` blocks** in `gates/` (all titled `gate G<n>: …`), run with `blood test`:
 
 | Gate | Tests | What |
 |---|---:|---|

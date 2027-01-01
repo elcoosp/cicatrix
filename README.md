@@ -8,8 +8,8 @@
     <a href="https://github.com/elcoosp/cicatrix/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/elcoosp/cicatrix/ci.yml?style=flat-square&label=ci" alt="CI status"/></a>
     <a href="cicatrix.blood"><img src="https://img.shields.io/badge/version-0.2.0-blue?style=flat-square" alt="Version 0.2.0"/></a>
     <a href="LICENSE-MIT"><img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue?style=flat-square" alt="License: MIT OR Apache-2.0"/></a>
-    <a href="workspace.blood"><img src="https://img.shields.io/badge/blood-0.0.29-B3122E?style=flat-square" alt="Blood toolchain 0.0.29"/></a>
-    <a href="docs/STATUS.md"><img src="https://img.shields.io/badge/tests-328%20passing-brightgreen?style=flat-square" alt="Tests passing"/></a>
+    <a href="workspace.blood"><img src="https://img.shields.io/badge/blood-0.0.30-B3122E?style=flat-square" alt="Blood toolchain 0.0.30"/></a>
+    <a href="docs/STATUS.md"><img src="https://img.shields.io/badge/tests-333%20passing-brightgreen?style=flat-square" alt="Tests passing"/></a>
     <a href="docs/CLAIMS.md"><img src="https://img.shields.io/badge/unsafe-0-brightgreen?style=flat-square" alt="Zero unsafe"/></a>
     <a href="ROADMAP.md"><img src="https://img.shields.io/badge/gates-27-B3122E?style=flat-square" alt="27 gates"/></a>
   </p>
@@ -25,7 +25,7 @@
 
 ## Quickstart
 
-Requires [Blood](https://github.com/anomalyco/blood) v0.0.29 or newer (`blood --version`).
+Requires [Blood](https://github.com/anomalyco/blood) v0.0.30 or newer (`blood --version`).
 
 ```bash
 git clone https://github.com/elcoosp/cicatrix
@@ -205,7 +205,7 @@ The gate ratchets each fresh ledger row against the committed reference
 [ledger/cicatrix.jsonl](ledger/cicatrix.jsonl); to run a longer campaign, copy a `g25_run` call from
 [gates/g25.blood](gates/g25.blood) with a new seed / `max_execs` and point `ledger` at a scratch file.
 
-Last results (gate seeds, 4 workers, Blood 0.0.29, macOS arm64):
+Last results (gate seeds, 4 workers, Blood 0.0.30, macOS arm64):
 
 | Target | Seed | Execs | Edges | Edge buckets | Verdict |
 |---|---|---|---|---|---|
@@ -223,7 +223,7 @@ the seed-2035 regression is pinned in `gates/g25.blood`.
 
 > [!NOTE]
 > v0.1, pre-release. Every row R0–R27 of the [roadmap](ROADMAP.md) is implemented and gated, and all
-> 27 gates (328 tests) are green on `main` under Blood v0.0.29 (`blood check` clean). macOS arm64 is
+> 27 gates (333 tests) are green on `main` under Blood v0.0.30 (`blood check` clean). macOS arm64 is
 > the measured host. Per-gate detail in [docs/STATUS.md](docs/STATUS.md), proofs in
 > [docs/CLAIMS.md](docs/CLAIMS.md).
 

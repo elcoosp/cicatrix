@@ -35,6 +35,12 @@ Performance, correctness and proof work after 0.1.1.
 
 ### Changed
 
+- Moved to **Blood 0.0.30**: toolchain pin, refreshed package lock, CI installs 0.0.30, docs and tests
+  badge (333). No source change was needed; \`blood lint\` surfaces the same advice classes as 0.0.29
+  (no new rule fired).
+
+### Changed
+
 - Moved to **Blood 0.0.29**: toolchain pin, refreshed package lock, CI installs 0.0.29, docs pins and the
   tests badge (328). `blood lint` on 0.0.29 raises advice only: 4 `bool_param_flag` and 2
   `too_many_params` in the engine's internal `fetch_cell` / `fetch_probe` / `lookup_entry_slot` /

@@ -1,7 +1,7 @@
 # RESUME — cicatrix status note (2026-12-28, 13:40 Paris)
 
 Head: **1091e53** on `main` — tree clean.
-Repo: https://github.com/elcoosp/cicatrix · Blood 0.0.29 (`workspace.blood` pins `toolchain: "0.0.29"`)
+Repo: https://github.com/elcoosp/cicatrix · Blood 0.0.30 (`workspace.blood` pins `toolchain: "0.0.30"`)
 
 ## What is done
 
@@ -17,7 +17,7 @@ Repo: https://github.com/elcoosp/cicatrix · Blood 0.0.29 (`workspace.blood` pin
 
 ## In flight when paused
 
-- **CI added** (committed, not yet observed green): `.github/workflows/ci.yml` (install Blood 0.0.29,
+- **CI added** (committed, not yet observed green): `.github/workflows/ci.yml` (install Blood 0.0.30,
   `blood pkg fetch`, lockfile unchanged, `blood check`, deterministic gates G0–G9, G11, G12, G14–G16,
   G19, G21, G22, G25, G26) and `.github/workflows/halyard.yml` (install halyard from
   `elcoosp/halyard@feat/blood-ecosystem`, `halyard plan --format json`, non-blocking,
