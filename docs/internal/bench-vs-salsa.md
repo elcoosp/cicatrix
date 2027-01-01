@@ -221,3 +221,10 @@ Medians: cicatrix B1 **987 ns/hit** (584–1392) vs salsa **38.3 ns/hit** (7.9�
 faster on the hit path; cicatrix B4 edit **12.96 ms** (7.58–47.05) vs salsa **45.86 ms**
 (5.56–95.22) → cicatrix ~3.5× faster on the edit pass. The spread is huge at this load; the
 directions match the quiet-host runs (B1 loss, B4 win) and no absolute claim is made from it.
+
+## ABBA after the per-snapshot memo cache (main 1987201)
+
+Load 1-minute observed 40.8–49.8 (5 pairs A,B,B,A; 10 samples per side). Medians: cicatrix B1
+**620 ns/hit** (samples 325–1025, best 197) vs salsa **28.1 ns/hit** (14.5–87.8) → salsa ~22× faster
+on the hit path at this load. B4 edit both sides 100 re-executions; the loaded timings are 4–75 ms
+for cicatrix and 9–118 ms for salsa — no ratio claimed from a host this loaded.
