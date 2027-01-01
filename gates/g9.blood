@@ -112,7 +112,7 @@ test "gate G9: version prints the facade version and store format" {
     provide { std.sys.MemFs } {
         let out: cicatrix.cli.Outcome = cicatrix.cli.run(["version"])
         assert out.exit_code == 0u8
-        assert out.output == "cicatrix 0.1.0 format 1\n"
+        assert out.output == "cicatrix ${cicatrix.VERSION} format ${cicatrix.FORMAT}\n"
         assert out.diagnostics == ""
     }
 }
